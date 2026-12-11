@@ -7,52 +7,64 @@ package main
 import (
 	"math"
 	"math/rand"
+	"sort"
 )
 
-// lmConfig is one pre-norm causal transformer block.
-// Tokens are bytes. The block is token embedding, position embedding,
-// layer norm, causal self-attention, a residual, layer norm, a feed-forward
-// layer, a residual, layer norm, and a vocabulary projection.
+// vecWidth is the width of each word vector in the Shakespeare model.
+const vecWidth = 64
+
+// lmConfig is a pre-norm causal transformer.
+// Each block is layer norm, causal self-attention, a residual, layer norm,
+// a feed-forward layer, and a residual. A final layer norm and a map back
+// to the word-vector width follow the stack.
 type lmConfig struct {
-	vocab, ctx, d, heads, dff int
+	words, ctx, d, heads, dff, layers int
 }
 
-func shakespeareConfig() lmConfig {
-	return lmConfig{vocab: 256, ctx: 32, d: 32, heads: 4, dff: 64}
+func shakespeareConfig(words int) lmConfig {
+	return lmConfig{words: words, ctx: 64, d: vecWidth, heads: 4, dff: 256, layers: 2}
 }
 
-// lm is a byte-level transformer language model.
-// Its parameter vector is autoencoded by the weight autoencoder.
+// lm is a word-vector transformer language model.
+// Each word is a unit vector of width d. The network reads those vectors
+// and scores the next word by a dot product with its vector. There is no
+// vocabulary-sized matrix. The transformer weights are autoencoded. The
+// word vectors are trained with the language loss and kept on the unit sphere.
 type lm struct {
-	vocab, ctx, d, heads, dff int
+	words, ctx, d, heads, dff int
 	p, g                      []float64
+	vecs, gVec                []float64
+	layers                    []block
 
-	emb, pos       int
+	pos        int
+	lnfw, lnfb int
+	out        int
+}
+
+type block struct {
 	ln1w, ln1b     int
 	wq, wk, wv, wo int
 	bq, bk, bv, bo int
 	ln2w, ln2b     int
 	w1, b1, w2, b2 int
-	lnfw, lnfb     int
-	wh, bh         int
 }
 
-func newLM(cfg lmConfig, rng *rand.Rand) *lm {
-	if cfg.vocab < 2 || cfg.ctx < 1 || cfg.d < 1 || cfg.heads < 1 || cfg.d%cfg.heads != 0 || cfg.dff < 1 {
+func newLM(cfg lmConfig, vecs []float64, rng *rand.Rand) *lm {
+	if cfg.words < 1 || cfg.ctx < 1 || cfg.d < 1 || cfg.heads < 1 || cfg.d%cfg.heads != 0 || cfg.dff < 1 || cfg.layers < 1 {
 		panic("lm config")
 	}
-	d, v, ctx, dff := cfg.d, cfg.vocab, cfg.ctx, cfg.dff
-	n := v*d + ctx*d +
-		2*d +
-		4*d*d + 4*d +
-		2*d +
-		d*dff + dff + dff*d + d +
-		2*d +
-		d*v + v
+	if len(vecs) != cfg.words*cfg.d {
+		panic("word vectors")
+	}
+	d, ctx, dff := cfg.d, cfg.ctx, cfg.dff
+	per := 2*d + 4*d*d + 4*d + 2*d + d*dff + dff + dff*d + d
+	n := ctx*d + cfg.layers*per + 2*d + d*d
 	m := &lm{
-		vocab: v, ctx: ctx, d: d, heads: cfg.heads, dff: dff,
-		p: make([]float64, n),
-		g: make([]float64, n),
+		words: cfg.words, ctx: ctx, d: d, heads: cfg.heads, dff: dff,
+		p:    make([]float64, n),
+		g:    make([]float64, n),
+		vecs: vecs,
+		gVec: make([]float64, len(vecs)),
 	}
 	o := 0
 	take := func(size int) int {
@@ -60,45 +72,42 @@ func newLM(cfg lmConfig, rng *rand.Rand) *lm {
 		o += size
 		return at
 	}
-	m.emb = take(v * d)
 	m.pos = take(ctx * d)
-	m.ln1w = take(d)
-	m.ln1b = take(d)
-	m.wq = take(d * d)
-	m.wk = take(d * d)
-	m.wv = take(d * d)
-	m.wo = take(d * d)
-	m.bq = take(d)
-	m.bk = take(d)
-	m.bv = take(d)
-	m.bo = take(d)
-	m.ln2w = take(d)
-	m.ln2b = take(d)
-	m.w1 = take(d * dff)
-	m.b1 = take(dff)
-	m.w2 = take(dff * d)
-	m.b2 = take(d)
+	m.layers = make([]block, cfg.layers)
+	for i := range m.layers {
+		m.layers[i] = block{
+			ln1w: take(d), ln1b: take(d),
+			wq: take(d * d), wk: take(d * d), wv: take(d * d), wo: take(d * d),
+			bq: take(d), bk: take(d), bv: take(d), bo: take(d),
+			ln2w: take(d), ln2b: take(d),
+			w1: take(d * dff), b1: take(dff),
+			w2: take(dff * d), b2: take(d),
+		}
+	}
 	m.lnfw = take(d)
 	m.lnfb = take(d)
-	m.wh = take(d * v)
-	m.bh = take(v)
+	m.out = take(d * d)
 	if o != n {
 		panic("lm parameter layout does not match the count")
 	}
 	const std = 0.02
-	initLM(rng, m.p[m.emb:m.emb+v*d], std)
 	initLM(rng, m.p[m.pos:m.pos+ctx*d], std)
-	initLM(rng, m.p[m.wq:m.wq+d*d], std)
-	initLM(rng, m.p[m.wk:m.wk+d*d], std)
-	initLM(rng, m.p[m.wv:m.wv+d*d], std)
-	initLM(rng, m.p[m.wo:m.wo+d*d], std)
-	initLM(rng, m.p[m.w1:m.w1+d*dff], std)
-	initLM(rng, m.p[m.w2:m.w2+dff*d], std)
-	initLM(rng, m.p[m.wh:m.wh+d*v], std)
-	for _, off := range []int{m.ln1w, m.ln2w, m.lnfw} {
-		for i := 0; i < d; i++ {
-			m.p[off+i] = 1
+	initLM(rng, m.p[m.out:m.out+d*d], std)
+	for _, layer := range m.layers {
+		initLM(rng, m.p[layer.wq:layer.wq+d*d], std)
+		initLM(rng, m.p[layer.wk:layer.wk+d*d], std)
+		initLM(rng, m.p[layer.wv:layer.wv+d*d], std)
+		initLM(rng, m.p[layer.wo:layer.wo+d*d], std)
+		initLM(rng, m.p[layer.w1:layer.w1+d*dff], std)
+		initLM(rng, m.p[layer.w2:layer.w2+dff*d], std)
+		for _, off := range []int{layer.ln1w, layer.ln2w} {
+			for j := 0; j < d; j++ {
+				m.p[off+j] = 1
+			}
 		}
+	}
+	for j := 0; j < d; j++ {
+		m.p[m.lnfw+j] = 1
 	}
 	return m
 }
@@ -116,14 +125,18 @@ type example struct {
 	in, tgt []int
 }
 
+type blockTape struct {
+	ln1, ln2 lnTape
+	mha      mhaTape
+	ffn      ffnTape
+	r1       []float64
+}
+
 type lmTape struct {
-	ids       []int
-	x, r1, r2 []float64
-	ln1, ln2  lnTape
-	lnf       lnTape
-	mha       mhaTape
-	ffn       ffnTape
-	logits    []float64
+	ids    []int
+	blocks []blockTape
+	lnf    lnTape
+	pred   []float64
 }
 
 // forward runs one window. len(ids) is at most the context length.
@@ -133,104 +146,208 @@ func (m *lm) forward(ids []int) lmTape {
 		panic("context length")
 	}
 	d := m.d
-	x := m.embed(ids)
-	n1 := lnForward(x, m.w(m.ln1w, d), m.w(m.ln1b, d), t, d)
-	ay, attn := mhaForward(n1.y,
-		m.w(m.wq, d*d), m.w(m.wk, d*d), m.w(m.wv, d*d), m.w(m.wo, d*d),
-		m.w(m.bq, d), m.w(m.bk, d), m.w(m.bv, d), m.w(m.bo, d),
-		t, d, m.heads)
-	r1 := addVec(x, ay)
-	n2 := lnForward(r1, m.w(m.ln2w, d), m.w(m.ln2b, d), t, d)
-	fy, ffn := ffnForward(n2.y, m.w(m.w1, d*m.dff), m.w(m.w2, m.dff*d), m.w(m.b1, m.dff), m.w(m.b2, d), t, d, m.dff)
-	r2 := addVec(r1, fy)
-	nf := lnForward(r2, m.w(m.lnfw, d), m.w(m.lnfb, d), t, d)
-	logits := mul(nf.y, m.w(m.wh, d*m.vocab), t, d, m.vocab)
-	addBias(logits, m.w(m.bh, m.vocab), t, m.vocab)
-	return lmTape{ids: append([]int(nil), ids...), x: x, r1: r1, r2: r2, ln1: n1, ln2: n2, lnf: nf, mha: attn, ffn: ffn, logits: logits}
+	h := m.embed(ids)
+	blocks := make([]blockTape, len(m.layers))
+	for li, layer := range m.layers {
+		n1 := lnForward(h, m.w(layer.ln1w, d), m.w(layer.ln1b, d), t, d)
+		ay, attn := mhaForward(n1.y,
+			m.w(layer.wq, d*d), m.w(layer.wk, d*d), m.w(layer.wv, d*d), m.w(layer.wo, d*d),
+			m.w(layer.bq, d), m.w(layer.bk, d), m.w(layer.bv, d), m.w(layer.bo, d),
+			t, d, m.heads)
+		r1 := addVec(h, ay)
+		n2 := lnForward(r1, m.w(layer.ln2w, d), m.w(layer.ln2b, d), t, d)
+		fy, ffn := ffnForward(n2.y, m.w(layer.w1, d*m.dff), m.w(layer.w2, m.dff*d), m.w(layer.b1, m.dff), m.w(layer.b2, d), t, d, m.dff)
+		h = addVec(r1, fy)
+		blocks[li] = blockTape{ln1: n1, ln2: n2, mha: attn, ffn: ffn, r1: r1}
+	}
+	nf := lnForward(h, m.w(m.lnfw, d), m.w(m.lnfb, d), t, d)
+	pred := mul(nf.y, m.w(m.out, d*d), t, d, d)
+	return lmTape{ids: append([]int(nil), ids...), blocks: blocks, lnf: nf, pred: pred}
 }
 
 func (m *lm) embed(ids []int) []float64 {
 	t, d := len(ids), m.d
 	x := make([]float64, t*d)
-	emb := m.w(m.emb, m.vocab*d)
 	pos := m.w(m.pos, m.ctx*d)
 	for i, id := range ids {
-		if id < 0 || id >= m.vocab {
+		if id < 0 || id >= m.words {
 			panic("token id")
 		}
+		base := id * d
 		for j := 0; j < d; j++ {
-			x[i*d+j] = emb[id*d+j] + pos[i*d+j]
+			x[i*d+j] = m.vecs[base+j] + pos[i*d+j]
 		}
 	}
 	return x
 }
 
-// backward accumulates the gradient of the mean token loss.
-// invN is 1 over the number of tokens in the whole batch.
-// The returned value is the sum of per-token negative log likelihoods.
-func (m *lm) backward(tp lmTape, tgt []int, invN float64) float64 {
-	t, d, v := len(tp.ids), m.d, m.vocab
+// backward accumulates the gradient of the mean next-word loss.
+// Each position scores the target word and either every word or nNeg other
+// words. nNeg <= 0 scores the whole lexicon. inv is 1 over the batch tokens.
+// The returned value is the sum of token losses. Word-vector gradients
+// accumulate into m.gVec, which this function does not clear.
+func (m *lm) backward(tp lmTape, tgt []int, inv float64, rng *rand.Rand, nNeg int) float64 {
+	t, d := len(tp.ids), m.d
 	if len(tgt) != t {
 		panic("target length")
 	}
-	dLog := make([]float64, t*v)
+	scale := math.Sqrt(float64(d))
+	dPred := make([]float64, t*d)
 	var nll float64
 	for i := 0; i < t; i++ {
-		row := tp.logits[i*v : (i+1)*v]
-		max := row[0]
-		for _, z := range row[1:] {
-			if z > max {
-				max = z
-			}
-		}
-		var sum float64
-		for _, z := range row {
-			sum += math.Exp(z - max)
-		}
-		nll += max + math.Log(sum) - row[tgt[i]]
-		invSum := 1 / sum
-		for j := 0; j < v; j++ {
-			dLog[i*v+j] = math.Exp(row[j]-max) * invSum * invN
-		}
-		dLog[i*v+tgt[i]] -= invN
+		pred := tp.pred[i*d : (i+1)*d]
+		classes := m.classes(tgt[i], rng, nNeg)
+		nll += m.scoreGrad(pred, dPred[i*d:(i+1)*d], tgt[i], classes, scale, inv)
 	}
 
 	dNf := make([]float64, t*d)
-	mulBackward(tp.lnf.y, m.w(m.wh, d*v), dLog, t, d, v, dNf, m.dw(m.wh, d*v))
-	accBias(m.dw(m.bh, v), dLog, t, v)
-	dR2 := lnBackward(tp.lnf, m.w(m.lnfw, d), m.dw(m.lnfw, d), m.dw(m.lnfb, d), dNf)
-
-	dN2 := ffnBackward(tp.ffn,
-		m.w(m.w1, d*m.dff), m.w(m.w2, m.dff*d),
-		m.dw(m.w1, d*m.dff), m.dw(m.w2, m.dff*d),
-		m.dw(m.b1, m.dff), m.dw(m.b2, d), dR2)
-	dR1Skip := lnBackward(tp.ln2, m.w(m.ln2w, d), m.dw(m.ln2w, d), m.dw(m.ln2b, d), dN2)
-	dR1 := make([]float64, t*d)
-	for i := range dR1 {
-		dR1[i] = dR2[i] + dR1Skip[i]
+	mulBackward(tp.lnf.y, m.w(m.out, d*d), dPred, t, d, d, dNf, m.dw(m.out, d*d))
+	dH := lnBackward(tp.lnf, m.w(m.lnfw, d), m.dw(m.lnfw, d), m.dw(m.lnfb, d), dNf)
+	for li := len(m.layers) - 1; li >= 0; li-- {
+		dH = m.backwardBlock(m.layers[li], tp.blocks[li], dH)
 	}
 
-	dN1 := mhaBackward(tp.mha,
-		m.w(m.wq, d*d), m.w(m.wk, d*d), m.w(m.wv, d*d), m.w(m.wo, d*d),
-		m.dw(m.wq, d*d), m.dw(m.wk, d*d), m.dw(m.wv, d*d), m.dw(m.wo, d*d),
-		m.dw(m.bq, d), m.dw(m.bk, d), m.dw(m.bv, d), m.dw(m.bo, d), dR1)
-	dXSkip := lnBackward(tp.ln1, m.w(m.ln1w, d), m.dw(m.ln1w, d), m.dw(m.ln1b, d), dN1)
-
-	gEmb := m.dw(m.emb, m.vocab*d)
 	gPos := m.dw(m.pos, m.ctx*d)
 	for i := 0; i < t; i++ {
 		id := tp.ids[i]
+		base := id * d
 		for j := 0; j < d; j++ {
-			g := dR1[i*d+j] + dXSkip[i*d+j]
-			gEmb[id*d+j] += g
+			g := dH[i*d+j]
 			gPos[i*d+j] += g
+			m.gVec[base+j] += g
 		}
 	}
 	return nll
 }
 
-// ce is the mean token negative log likelihood. Gradients accumulate into m.g.
-func (m *lm) ce(batch []example) float64 {
+// classes is the target followed by other word ids. nNeg <= 0, or a request
+// for every other word, returns the whole lexicon.
+func (m *lm) classes(tgt int, rng *rand.Rand, nNeg int) []int {
+	if tgt < 0 || tgt >= m.words {
+		panic("token id")
+	}
+	if nNeg <= 0 || nNeg >= m.words-1 {
+		ids := make([]int, m.words)
+		for i := range ids {
+			ids[i] = i
+		}
+		return ids
+	}
+	if rng == nil {
+		panic("missing rng")
+	}
+	ids := make([]int, 1, nNeg+1)
+	ids[0] = tgt
+	for len(ids) < nNeg+1 {
+		id := rng.Intn(m.words)
+		dup := false
+		for _, have := range ids {
+			if have == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// scoreGrad writes the gradient of one token's log loss. classes contains tgt.
+func (m *lm) scoreGrad(pred, dPred []float64, tgt int, classes []int, scale, inv float64) float64 {
+	d := m.d
+	scores := make([]float64, len(classes))
+	max := math.Inf(-1)
+	tIndex := -1
+	for k, id := range classes {
+		if id == tgt {
+			tIndex = k
+		}
+		base := id * d
+		var s float64
+		for j := 0; j < d; j++ {
+			s += pred[j] * m.vecs[base+j]
+		}
+		s *= scale
+		scores[k] = s
+		if s > max {
+			max = s
+		}
+	}
+	if tIndex < 0 {
+		panic("target not scored")
+	}
+	tgtScore := scores[tIndex]
+	var sum float64
+	for k, s := range scores {
+		e := math.Exp(s - max)
+		scores[k] = e
+		sum += e
+	}
+	invSum := 1 / sum
+	for k, id := range classes {
+		ds := scores[k] * invSum
+		if k == tIndex {
+			ds -= 1
+		}
+		ds *= inv * scale
+		base := id * d
+		for j := 0; j < d; j++ {
+			dPred[j] += ds * m.vecs[base+j]
+			m.gVec[base+j] += ds * pred[j]
+		}
+	}
+	return max + math.Log(sum) - tgtScore
+}
+
+// normalizeVecs puts every word vector back on the unit sphere.
+func (m *lm) normalizeVecs() {
+	d := m.d
+	for i := 0; i < m.words; i++ {
+		row := m.vecs[i*d : (i+1)*d]
+		var sum float64
+		for _, v := range row {
+			sum += v * v
+		}
+		if sum == 0 {
+			continue
+		}
+		inv := 1 / math.Sqrt(sum)
+		for j := range row {
+			row[j] *= inv
+		}
+	}
+}
+
+func (m *lm) backwardBlock(layer block, tp blockTape, dH []float64) []float64 {
+	d := m.d
+	dN2 := ffnBackward(tp.ffn,
+		m.w(layer.w1, d*m.dff), m.w(layer.w2, m.dff*d),
+		m.dw(layer.w1, d*m.dff), m.dw(layer.w2, m.dff*d),
+		m.dw(layer.b1, m.dff), m.dw(layer.b2, d), dH)
+	dR1Skip := lnBackward(tp.ln2, m.w(layer.ln2w, d), m.dw(layer.ln2w, d), m.dw(layer.ln2b, d), dN2)
+	dR1 := make([]float64, len(dH))
+	for i := range dR1 {
+		dR1[i] = dH[i] + dR1Skip[i]
+	}
+	dN1 := mhaBackward(tp.mha,
+		m.w(layer.wq, d*d), m.w(layer.wk, d*d), m.w(layer.wv, d*d), m.w(layer.wo, d*d),
+		m.dw(layer.wq, d*d), m.dw(layer.wk, d*d), m.dw(layer.wv, d*d), m.dw(layer.wo, d*d),
+		m.dw(layer.bq, d), m.dw(layer.bk, d), m.dw(layer.bv, d), m.dw(layer.bo, d), dR1)
+	dIn := lnBackward(tp.ln1, m.w(layer.ln1w, d), m.dw(layer.ln1w, d), m.dw(layer.ln1b, d), dN1)
+	for i := range dIn {
+		dIn[i] += dR1[i]
+	}
+	return dIn
+}
+
+// nll is the mean next-word loss. nNeg <= 0 scores every word vector.
+// Transformer gradients accumulate into m.g. Word-vector gradients replace m.gVec.
+func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float64 {
+	for i := range m.gVec {
+		m.gVec[i] = 0
+	}
 	n := 0
 	for _, ex := range batch {
 		n += len(ex.in)
@@ -242,43 +359,71 @@ func (m *lm) ce(batch []example) float64 {
 	var sum float64
 	for _, ex := range batch {
 		tp := m.forward(ex.in)
-		sum += m.backward(tp, ex.tgt, inv)
+		sum += m.backward(tp, ex.tgt, inv, rng, nNeg)
 	}
 	return sum / float64(n)
 }
 
-// sample continues prompt by n bytes drawn from the model.
-func (m *lm) sample(rng *rand.Rand, prompt string, n int) string {
-	buf := []byte(prompt)
+// sample continues prompt by n tokens. Each step predicts a vector and
+// picks a word near it. temp scales the similarities. topK keeps only the
+// nearest words; zero or a topK at least as wide as the lexicon keeps every word.
+func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float64, topK int) []int {
+	if temp <= 0 {
+		temp = 1
+	}
+	ids := append([]int(nil), prompt...)
+	if len(ids) == 0 {
+		ids = []int{0}
+	}
+	scores := make([]float64, m.words)
 	for range n {
-		window := buf
+		window := ids
 		if len(window) > m.ctx {
 			window = window[len(window)-m.ctx:]
 		}
-		if len(window) == 0 {
-			window = []byte{0}
+		tp := m.forward(window)
+		pred := tp.pred[(len(window)-1)*m.d : len(window)*m.d]
+		scale := math.Sqrt(float64(m.d))
+		for i := 0; i < m.words; i++ {
+			base := i * m.d
+			var s float64
+			for j := 0; j < m.d; j++ {
+				s += pred[j] * m.vecs[base+j]
+			}
+			scores[i] = s * scale
 		}
-		ids := make([]int, len(window))
-		for i, b := range window {
-			ids[i] = int(b)
-		}
-		tp := m.forward(ids)
-		row := tp.logits[(len(ids)-1)*m.vocab : len(ids)*m.vocab]
-		buf = append(buf, byte(sampleRow(rng, row)))
+		ids = append(ids, sampleRow(rng, scores, temp, topK))
 	}
-	return string(buf)
+	return ids
 }
 
-func sampleRow(rng *rand.Rand, logits []float64) int {
-	max := logits[0]
-	for _, v := range logits[1:] {
+func sampleRow(rng *rand.Rand, logits []float64, temp float64, topK int) int {
+	row := make([]float64, len(logits))
+	for i, v := range logits {
+		row[i] = v / temp
+	}
+	if topK > 0 && topK < len(row) {
+		order := append([]float64(nil), row...)
+		sort.Float64s(order)
+		thresh := order[len(order)-topK]
+		for i, v := range row {
+			if v < thresh {
+				row[i] = math.Inf(-1)
+			}
+		}
+	}
+	max := math.Inf(-1)
+	for _, v := range row {
 		if v > max {
 			max = v
 		}
 	}
 	var sum float64
-	probs := make([]float64, len(logits))
-	for i, v := range logits {
+	probs := make([]float64, len(row))
+	for i, v := range row {
+		if math.IsInf(v, -1) {
+			continue
+		}
 		probs[i] = math.Exp(v - max)
 		sum += probs[i]
 	}
@@ -290,7 +435,7 @@ func sampleRow(rng *rand.Rand, logits []float64) int {
 			return i
 		}
 	}
-	return len(logits) - 1
+	return len(row) - 1
 }
 
 func addVec(a, b []float64) []float64 {

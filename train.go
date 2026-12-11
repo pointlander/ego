@@ -6,16 +6,17 @@ package main
 
 import (
 	"math"
+	"math/rand"
 	"os"
 	"strings"
 )
 
 // learn runs one joint update and returns the losses from before it.
 // The autoencoder takes its self-reconstruction step first. A second step
-// reconstructs the language-model weights and applies the language-model
-// cross-entropy. Splitting the steps keeps the self-reconstruction gradient
-// intact when it is clipped.
-func learn(ae *model, aeOpt *adam, net *lm, lmOpt *adam, batch []example, wScale, aeLR, lmLR float64) (ce, selfMSE, weightMSE, weightRel float64) {
+// reconstructs the transformer weights and applies the word-vector loss.
+// Splitting the steps keeps the self-reconstruction gradient intact when it
+// is clipped. Word vectors take their own step and are returned to the unit sphere.
+func learn(ae *model, aeOpt *adam, net *lm, lmOpt, vecOpt *adam, batch []example, wScale, aeLR, lmLR float64, rng *rand.Rand, nNeg int) (nll, selfMSE, weightMSE, weightRel float64) {
 	selfMSE = ae.backward(ae.forward())
 	aeOpt.step(ae, aeLR)
 	for i := range ae.g {
@@ -25,10 +26,12 @@ func learn(ae *model, aeOpt *adam, net *lm, lmOpt *adam, batch []example, wScale
 		net.g[i] = 0
 	}
 	weightMSE, weightRel = ae.encodeAll(net.p, net.g, wScale)
-	ce = net.ce(batch)
+	nll = net.nll(batch, rng, nNeg)
 	aeOpt.step(ae, aeLR)
 	lmOpt.stepPlain(net.p, net.g, lmLR)
-	return ce, selfMSE, weightMSE, weightRel
+	vecOpt.stepPlain(net.vecs, net.gVec, lmLR)
+	net.normalizeVecs()
+	return nll, selfMSE, weightMSE, weightRel
 }
 
 // weightScale balances the autoencoder's two reconstruction gradients.
@@ -92,9 +95,9 @@ func stripGutenberg(s string) string {
 	return s
 }
 
-// nextBatch reads n non-overlapping windows of ctx bytes. Each window's
-// target is the following byte. The cursor wraps to the start of data.
-func nextBatch(data []byte, pos *int, ctx, n int) []example {
+// nextBatch reads n non-overlapping windows of ctx tokens. Each window's
+// target is the following token. The cursor wraps to the start of data.
+func nextBatch(data []int, pos *int, ctx, n int) []example {
 	need := ctx + 1
 	if len(data) < need {
 		panic("corpus shorter than the context")
@@ -107,8 +110,8 @@ func nextBatch(data []byte, pos *int, ctx, n int) []example {
 		in := make([]int, ctx)
 		tgt := make([]int, ctx)
 		for j := 0; j < ctx; j++ {
-			in[j] = int(data[*pos+j])
-			tgt[j] = int(data[*pos+j+1])
+			in[j] = data[*pos+j]
+			tgt[j] = data[*pos+j+1]
 		}
 		batch[i] = example{in: in, tgt: tgt}
 		*pos += ctx

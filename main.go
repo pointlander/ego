@@ -11,32 +11,48 @@ import (
 	"os"
 )
 
+const (
+	epochs     = 3
+	batch      = 16
+	aeLR       = 1e-3
+	lmLR       = 1e-3
+	warmup     = 1200
+	sampleTemp = 0.8
+	sampleTopK = 40
+	nNeg       = 64
+	// weightDamp lowers the balanced weight-reconstruction scale so the
+	// language-model gradient keeps most of the update.
+	weightDamp = 0.25
+)
+
 func main() {
-	data, err := loadCorpus("pg100.txt")
+	raw, err := loadCorpus("pg100.txt")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ego: %s\n", err)
 		os.Exit(1)
 	}
+	pieces := tokenize(string(raw))
+	lex := buildVocab(pieces, 0, vecWidth)
+	ids := lex.encode(pieces)
+	if len(ids) < 65 {
+		fmt.Fprintf(os.Stderr, "ego: corpus is shorter than the context\n")
+		os.Exit(1)
+	}
+
 	rng := rand.New(rand.NewSource(1))
 	ae := newModel(rng)
-	net := newLM(shakespeareConfig(), rng)
+	cfg := shakespeareConfig(len(lex.tok))
+	net := newLM(cfg, lex.vec, rng)
 	aeOpt := newAdam(len(ae.p))
 	lmOpt := newAdam(len(net.p))
+	vecOpt := newAdam(len(net.vecs))
 
-	fmt.Printf("corpus %d bytes\n", len(data))
-	fmt.Printf("autoencoder parameters %d tokens %d\n", len(ae.p), ae.tokens())
-	fmt.Printf("transformer parameters %d width %d heads %d context %d\n", len(net.p), net.d, net.heads, net.ctx)
+	fmt.Printf("corpus %d bytes %d tokens words %d vector %d\n", len(raw), len(ids), len(lex.tok), lex.width)
+	fmt.Printf("autoencoder parameters %d tokens %d bottleneck %d\n", len(ae.p), ae.tokens(), dBot)
+	fmt.Printf("transformer parameters %d layers %d width %d ff %d heads %d context %d\n",
+		len(net.p), len(net.layers), net.d, net.dff, net.heads, net.ctx)
+	fmt.Printf("negatives %d chance nll %.2f\n", nNeg, math.Log(float64(nNeg+1)))
 
-	const (
-		warmup = 1200
-		steps  = 1500
-		batch  = 8
-		aeLR   = 1e-3
-		lmLR   = 1e-3
-	)
-	// The autoencoder first learns to reconstruct itself. Joint training
-	// then keeps that term on its own optimizer step, so the language-model
-	// reconstruction does not crowd it out of the clipped gradient.
 	for step := 1; step <= warmup; step++ {
 		selfMSE := ae.backward(ae.forward())
 		if math.IsNaN(selfMSE) {
@@ -49,23 +65,36 @@ func main() {
 		}
 	}
 
-	wScale := weightScale(ae, net)
+	wScale := weightScale(ae, net) * weightDamp
 	fmt.Printf("weight loss scale %.6f\n", wScale)
 
+	perStep := batch * net.ctx
+	steps := epochs * len(ids) / perStep
+	if steps < 1 {
+		steps = 1
+	}
+	fmt.Printf("steps %d epochs %d\n", steps, epochs)
+
 	pos := 0
+	prompt := lex.encode(tokenize("To be, or not to be, that is the"))
 	for step := 1; step <= steps; step++ {
-		examples := nextBatch(data, &pos, net.ctx, batch)
-		ce, selfMSE, weightMSE, weightRel := learn(ae, aeOpt, net, lmOpt, examples, wScale, aeLR, lmLR)
-		if math.IsNaN(ce) || math.IsNaN(selfMSE) || math.IsNaN(weightMSE) {
+		examples := nextBatch(ids, &pos, net.ctx, batch)
+		loss, selfMSE, weightMSE, weightRel := learn(ae, aeOpt, net, lmOpt, vecOpt, examples, wScale, aeLR, lmLR, rng, nNeg)
+		if math.IsNaN(loss) || math.IsNaN(selfMSE) || math.IsNaN(weightMSE) {
 			fmt.Printf("step %d diverged\n", step)
 			os.Exit(1)
 		}
-		if step == 1 || step%100 == 0 {
-			fmt.Printf("step %5d  ce %.4f  self %.6f  weights %.6f  weight rel %.4f\n",
-				step, ce, selfMSE, weightMSE, weightRel)
+		if step == 1 || step%100 == 0 || step == steps {
+			fmt.Printf("step %5d  nll %.4f  self %.6f  weights %.6f  weight rel %.4f\n",
+				step, loss, selfMSE, weightMSE, weightRel)
 		}
-		if step%500 == 0 || step == steps {
-			fmt.Printf("%s\n", net.sample(rng, "To be, or not to be, that is the ", 80))
+		every := steps / 3
+		if every < 1 {
+			every = 1
+		}
+		if step%every == 0 || step == steps {
+			got := net.sample(rng, prompt, 40, sampleTemp, sampleTopK)
+			fmt.Printf("%s\n", lex.text(got))
 		}
 	}
 }

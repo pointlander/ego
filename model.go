@@ -7,6 +7,8 @@ package main
 import (
 	"math"
 	"math/rand"
+	"runtime"
+	"sync"
 )
 
 // Width of each stream. The parameter vector is packed into tokens of
@@ -14,8 +16,8 @@ import (
 // autoencoder has to pass every weight through a narrower stream.
 const (
 	dModel = 8
-	dBot   = 4
-	dFF    = 16
+	dBot   = 6
+	dFF    = 32
 )
 
 // model is a self-attention layer, a feed-forward layer, a self-attention
@@ -207,7 +209,7 @@ func (m *model) backward(tp tape) float64 {
 	return sse / n
 }
 
-// encodeAll reconstructs x in chunks the size of this model's own parameter
+// encodeAll reconstructs x in chunks longer than this model's own parameter
 // vector. Gradients are for gradScale * mean((y-x)^2) over the whole vector,
 // with the target detached. Input gradients are added to g and parameter
 // gradients are added to m.g. m.g is not cleared. The returned mean squared
@@ -227,16 +229,29 @@ func (m *model) encodeAll(x, g []float64, gradScale float64) (mse, rel float64) 
 		copy(bufX, x)
 		bufG = make([]float64, padded)
 	}
-	chunk := m.tokens() * dModel
+	// Two self-encoding lengths, so one pass mixes more weights than the
+	// autoencoder's own parameter vector.
+	chunk := m.tokens() * dModel * 2
 	var sse, energy float64
 	inv := gradScale * 2 / float64(n)
+	type span struct{ off, end int }
+	var spans []span
 	for off := 0; off < padded; {
 		end := off + chunk
 		if end > padded {
 			end = padded
 		}
+		spans = append(spans, span{off, end})
+		off = end
+	}
+	// One chunk writes straight into m.g, matching a lone backward pass.
+	// Several chunks share the weights and write disjoint input-gradient
+	// slices, so each worker keeps its own parameter gradient.
+	run := func(off, end int, gAE []float64) (sse, energy float64) {
+		wm := *m
+		wm.g = gAE
 		part := bufX[off:end]
-		tp := m.forwardInput(part)
+		tp := wm.forwardInput(part)
 		dy := make([]float64, len(part))
 		for i, yv := range tp.y {
 			if off+i >= n {
@@ -247,8 +262,44 @@ func (m *model) encodeAll(x, g []float64, gradScale float64) (mse, rel float64) 
 			energy += tp.target[i] * tp.target[i]
 			dy[i] = d * inv
 		}
-		m.apply(tp, dy, bufG[off:end])
-		off = end
+		wm.apply(tp, dy, bufG[off:end])
+		return sse, energy
+	}
+	if len(spans) == 1 {
+		sse, energy = run(spans[0].off, spans[0].end, m.g)
+	} else {
+		nwork := runtime.GOMAXPROCS(0)
+		if nwork > len(spans) {
+			nwork = len(spans)
+		}
+		partialG := make([][]float64, nwork)
+		partialSSE := make([]float64, nwork)
+		partialE := make([]float64, nwork)
+		var wg sync.WaitGroup
+		wg.Add(nwork)
+		for w := 0; w < nwork; w++ {
+			go func(w int) {
+				defer wg.Done()
+				gAE := make([]float64, len(m.g))
+				var ps, pe float64
+				for i := w; i < len(spans); i += nwork {
+					s, e := run(spans[i].off, spans[i].end, gAE)
+					ps += s
+					pe += e
+				}
+				partialG[w] = gAE
+				partialSSE[w] = ps
+				partialE[w] = pe
+			}(w)
+		}
+		wg.Wait()
+		for w := 0; w < nwork; w++ {
+			sse += partialSSE[w]
+			energy += partialE[w]
+			for i, v := range partialG[w] {
+				m.g[i] += v
+			}
+		}
 	}
 	if padded != n {
 		copy(g, bufG[:n])
@@ -461,12 +512,14 @@ func geluPrime(x float64) float64 {
 func mul(x, w []float64, t, in, out int) []float64 {
 	y := make([]float64, t*out)
 	for ti := 0; ti < t; ti++ {
-		for j := 0; j < out; j++ {
-			var s float64
-			for i := 0; i < in; i++ {
-				s += x[ti*in+i] * w[i*out+j]
+		yrow := y[ti*out : (ti+1)*out]
+		xrow := x[ti*in : (ti+1)*in]
+		for i := 0; i < in; i++ {
+			xi := xrow[i]
+			wrow := w[i*out : (i+1)*out]
+			for j := 0; j < out; j++ {
+				yrow[j] += xi * wrow[j]
 			}
-			y[ti*out+j] = s
 		}
 	}
 	return y
@@ -475,12 +528,20 @@ func mul(x, w []float64, t, in, out int) []float64 {
 // mulBackward accumulates dX and dW for Y = X W.
 func mulBackward(x, w, dy []float64, t, in, out int, dx, dw []float64) {
 	for ti := 0; ti < t; ti++ {
-		for j := 0; j < out; j++ {
-			g := dy[ti*out+j]
-			for i := 0; i < in; i++ {
-				dx[ti*in+i] += g * w[i*out+j]
-				dw[i*out+j] += x[ti*in+i] * g
+		dyrow := dy[ti*out : (ti+1)*out]
+		xrow := x[ti*in : (ti+1)*in]
+		dxrow := dx[ti*in : (ti+1)*in]
+		for i := 0; i < in; i++ {
+			xi := xrow[i]
+			wrow := w[i*out : (i+1)*out]
+			dwrow := dw[i*out : (i+1)*out]
+			var acc float64
+			for j := 0; j < out; j++ {
+				g := dyrow[j]
+				acc += g * wrow[j]
+				dwrow[j] += xi * g
 			}
+			dxrow[i] += acc
 		}
 	}
 }
