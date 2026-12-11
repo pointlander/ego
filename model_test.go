@@ -59,6 +59,25 @@ func TestLossFalls(t *testing.T) {
 	}
 }
 
+func TestEncodeMatchesBackward(t *testing.T) {
+	m := newModel(rand.New(rand.NewSource(3)))
+	want := m.backward(m.forward())
+	gotG := append([]float64(nil), m.g...)
+	for i := range m.g {
+		m.g[i] = 0
+	}
+	gIn := make([]float64, len(m.p))
+	mse, _ := m.encodeAll(m.p, gIn, 1)
+	if math.Abs(mse-want) > 1e-12 {
+		t.Fatalf("mse %.12g want %.12g", mse, want)
+	}
+	for i := range m.g {
+		if math.Abs(m.g[i]+gIn[i]-gotG[i]) > 1e-9 {
+			t.Fatalf("grad %d: encode %.6g backward %.6g", i, m.g[i]+gIn[i], gotG[i])
+		}
+	}
+}
+
 func lossAt(m *model, target []float64) float64 {
 	tp := m.forward()
 	var s float64

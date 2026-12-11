@@ -19,11 +19,16 @@ const (
 )
 
 // model is a self-attention layer, a feed-forward layer, a self-attention
-// layer, and a feed-forward layer. The input is the model's own parameter
-// vector, split into tokens. The loss is mean squared error against that
-// vector, with the target detached.
+// layer, and a feed-forward layer. A parameter vector is split into tokens
+// of width dModel. The first feed-forward layer narrows each token to dBot
+// and the second restores the width. The loss is mean squared error against
+// the input vector, with the target detached.
 //
-// The zero vector reconstructs itself. After every update the parameters
+// forward encodes this model's own parameters. encodeAll encodes any other
+// vector of the same width, in chunks, and is how the language model is
+// autoencoded.
+//
+// The zero vector reconstructs itself. After every update these parameters
 // are projected back to their initial Euclidean norm so the trivial fixed
 // point stays off the search sphere.
 type model struct {
@@ -154,10 +159,17 @@ type tape struct {
 	y      []float64
 }
 
-// forward runs the four layers on the packed parameters.
-func (m *model) forward() tape {
-	t := m.tokens()
-	x := append([]float64(nil), m.p...)
+// forward runs the four layers on this model's own packed parameters.
+func (m *model) forward() tape { return m.forwardInput(m.p) }
+
+// forwardInput runs the four layers on in. in is copied, and the copy is
+// the detached reconstruction target. len(in) must be a multiple of dModel.
+func (m *model) forwardInput(in []float64) tape {
+	if len(in) == 0 || len(in)%dModel != 0 {
+		panic("input length is not divisible by dModel")
+	}
+	t := len(in) / dModel
+	x := append([]float64(nil), in...)
 	q1, k1, v1, o1 := m.sa1()
 	y1, sa1 := attnForward(x, q1, k1, v1, o1, t, dModel)
 	a1, b1 := m.ff1()
@@ -167,7 +179,7 @@ func (m *model) forward() tape {
 	a2, b2 := m.ff2()
 	y, ff2 := ffForward(y2, a2, b2, t, dBot, dFF, dModel)
 	return tape{
-		target: append([]float64(nil), m.p...),
+		target: append([]float64(nil), in...),
 		sa1:    sa1,
 		ff1:    ff1,
 		sa2:    sa2,
@@ -176,7 +188,7 @@ func (m *model) forward() tape {
 	}
 }
 
-// backward writes the parameter gradient of loss into m.g.
+// backward writes the gradient of the mean squared error into m.g.
 // The reconstruction target is constant. The input is not: it is the
 // parameter vector, so its gradient is added back into m.g.
 func (m *model) backward(tp tape) float64 {
@@ -185,12 +197,73 @@ func (m *model) backward(tp tape) float64 {
 	}
 	n := float64(len(tp.target))
 	dy := make([]float64, len(tp.y))
-	var s float64
+	var sse float64
 	for i, v := range tp.y {
 		d := v - tp.target[i]
-		s += d * d
+		sse += d * d
 		dy[i] = 2 * d / n
 	}
+	m.apply(tp, dy, m.g)
+	return sse / n
+}
+
+// encodeAll reconstructs x in chunks the size of this model's own parameter
+// vector. Gradients are for gradScale * mean((y-x)^2) over the whole vector,
+// with the target detached. Input gradients are added to g and parameter
+// gradients are added to m.g. m.g is not cleared. The returned mean squared
+// error and relative error are unscaled.
+func (m *model) encodeAll(x, g []float64, gradScale float64) (mse, rel float64) {
+	if len(x) != len(g) || len(x) == 0 {
+		panic("encodeAll input")
+	}
+	n := len(x)
+	padded := n
+	if r := padded % dModel; r != 0 {
+		padded += dModel - r
+	}
+	bufX, bufG := x, g
+	if padded != n {
+		bufX = make([]float64, padded)
+		copy(bufX, x)
+		bufG = make([]float64, padded)
+	}
+	chunk := m.tokens() * dModel
+	var sse, energy float64
+	inv := gradScale * 2 / float64(n)
+	for off := 0; off < padded; {
+		end := off + chunk
+		if end > padded {
+			end = padded
+		}
+		part := bufX[off:end]
+		tp := m.forwardInput(part)
+		dy := make([]float64, len(part))
+		for i, yv := range tp.y {
+			if off+i >= n {
+				continue
+			}
+			d := yv - tp.target[i]
+			sse += d * d
+			energy += tp.target[i] * tp.target[i]
+			dy[i] = d * inv
+		}
+		m.apply(tp, dy, bufG[off:end])
+		off = end
+	}
+	if padded != n {
+		copy(g, bufG[:n])
+	}
+	mse = sse / float64(n)
+	if energy == 0 {
+		return mse, 0
+	}
+	rel = math.Sqrt(sse / energy)
+	return mse, rel
+}
+
+// apply backpropagates dy through the four layers.
+// Parameter gradients accumulate into m.g. Input gradients accumulate into gIn.
+func (m *model) apply(tp tape, dy, gIn []float64) {
 	a2, b2 := m.ff2()
 	ga2, gb2 := m.dff2()
 	dSa2 := ffBackward(tp.ff2, a2, b2, ga2, gb2, dy)
@@ -204,9 +277,8 @@ func (m *model) backward(tp tape) float64 {
 	gq1, gk1, gv1, go1 := m.dsa1()
 	dx := attnBackward(tp.sa1, q1, k1, v1, o1, gq1, gk1, gv1, go1, dSa1)
 	for i, v := range dx {
-		m.g[i] += v
+		gIn[i] += v
 	}
-	return s / n
 }
 
 // rel is ||y - target|| / ||target||.
@@ -435,15 +507,25 @@ func newAdam(n int) *adam {
 func (a *adam) step(m *model, lr float64) {
 	tangent(m.p, m.g)
 	clip(m.g, 1)
+	a.update(m.p, m.g, lr)
+	m.project()
+}
+
+// stepPlain is Adam with gradient clipping and no sphere projection.
+func (a *adam) stepPlain(p, g []float64, lr float64) {
+	clip(g, 1)
+	a.update(p, g, lr)
+}
+
+func (a *adam) update(p, g []float64, lr float64) {
 	a.t++
 	b1t := 1 - math.Pow(a.b1, float64(a.t))
 	b2t := 1 - math.Pow(a.b2, float64(a.t))
-	for i, g := range m.g {
-		a.m[i] = a.b1*a.m[i] + (1-a.b1)*g
-		a.v[i] = a.b2*a.v[i] + (1-a.b2)*g*g
-		m.p[i] -= lr * (a.m[i] / b1t) / (math.Sqrt(a.v[i]/b2t) + a.eps)
+	for i, gi := range g {
+		a.m[i] = a.b1*a.m[i] + (1-a.b1)*gi
+		a.v[i] = a.b2*a.v[i] + (1-a.b2)*gi*gi
+		p[i] -= lr * (a.m[i] / b1t) / (math.Sqrt(a.v[i]/b2t) + a.eps)
 	}
-	m.project()
 }
 
 func tangent(p, g []float64) {
