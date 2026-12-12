@@ -30,13 +30,15 @@ func main() {
 	pieces := tokenize(string(raw))
 	lex := buildVocab(pieces, 0, vecWidth)
 	ids := lex.encode(pieces)
-	if len(ids) < 65 {
+	cfg := shakespeareConfig(len(lex.tok))
+	need := (cfg.ctx+1)/2 + 1
+	if len(ids) < need {
 		fmt.Fprintf(os.Stderr, "ego: corpus is shorter than the context\n")
 		os.Exit(1)
 	}
 
 	rng := rand.New(rand.NewSource(1))
-	net := newLM(shakespeareConfig(len(lex.tok)), lex.vec, rng)
+	net := newLM(cfg, lex.vec, rng)
 	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
 
@@ -45,12 +47,14 @@ func main() {
 		len(net.p), len(net.layers), net.d, net.dff, net.heads, net.ctx)
 	fmt.Printf("negatives %d chance nll %.2f\n", nNeg, math.Log(float64(nNeg+1)))
 
+	var textPos, weightPos int
 	for step := 1; step <= warmup; step++ {
 		target := append([]float32(nil), net.p...)
 		for i := range net.g {
 			net.g[i] = 0
 		}
-		mse, rel := net.reconstruct(target)
+		examples := nextMixed(ids, &textPos, &weightPos, net.ctx, batch, len(net.p))
+		_, mse, rel := net.batchLoss(examples, target, false, true, nil, 0)
 		if math.IsNaN(float64(mse)) {
 			fmt.Printf("warmup %d diverged\n", step)
 			os.Exit(1)
@@ -60,18 +64,19 @@ func main() {
 			fmt.Printf("warmup %5d  recon %.6f  rel %.4f\n", step, mse, rel)
 		}
 	}
+	textPos = 0
 
-	perStep := batch * net.ctx
+	nWord := (net.ctx + 1) / 2
+	perStep := batch * nWord
 	steps := epochs * len(ids) / perStep
 	if steps < 1 {
 		steps = 1
 	}
 	fmt.Printf("steps %d epochs %d\n", steps, epochs)
 
-	pos := 0
 	prompt := lex.encode(tokenize("To be, or not to be, that is the"))
 	for step := 1; step <= steps; step++ {
-		examples := nextBatch(ids, &pos, net.ctx, batch)
+		examples := nextMixed(ids, &textPos, &weightPos, net.ctx, batch, len(net.p))
 		loss, mse, rel := learn(net, opt, vecOpt, examples, lr, rng, nNeg)
 		if math.IsNaN(float64(loss)) || math.IsNaN(float64(mse)) {
 			fmt.Printf("step %d diverged\n", step)

@@ -6,9 +6,8 @@ package main
 
 import (
 	"math/rand"
-	"runtime"
 	"slices"
-	"sync"
+	"strconv"
 )
 
 // vecWidth is the width of each word vector in the Shakespeare model.
@@ -23,21 +22,24 @@ type lmConfig struct {
 }
 
 // shakespeareConfig is the model trained on pg100.txt.
-// Word vectors and weight tokens both enter and leave as 64 floats.
+// A token is 64 floats: a 63-float unit direction and one value channel.
 func shakespeareConfig(words int) lmConfig {
 	return lmConfig{words: words, ctx: 64, d: vecWidth, heads: 4, dff: 256, layers: 2}
 }
 
 // lm is a word-vector transformer that reconstructs its own weights.
-// Word vectors and slices of the parameter vector share one path: d floats
-// in, the causal stack, d floats out. The Shakespeare model uses width 64.
-// The language loss scores the next word by a dot product. There is no
-// vocabulary-sized matrix. Word vectors stay outside the reconstructed
-// parameter vector, train with the language loss, and stay on the unit sphere.
+// A token is d floats. The leading d-1 floats are a unit direction and the
+// last float is a value channel. Words keep that channel at 0. Each parameter
+// is one token: its direction is a word vector of the parameter index, and
+// its value channel carries the parameter. Training windows alternate word
+// tokens and weight tokens. The Shakespeare model uses width 64. The language
+// loss scores the next word by a dot product. Word vectors stay outside the
+// reconstructed parameter vector.
 type lm struct {
 	words, ctx, d, heads, dff int
 	p, g                      []float32
 	vecs, gVec                []float32
+	code                      []float32
 	layers                    []block
 
 	pos        int
@@ -54,7 +56,7 @@ type block struct {
 }
 
 func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
-	if cfg.words < 1 || cfg.ctx < 1 || cfg.d < 1 || cfg.heads < 1 || cfg.d%cfg.heads != 0 || cfg.dff < 1 || cfg.layers < 1 {
+	if cfg.words < 1 || cfg.ctx < 1 || cfg.d < 2 || cfg.heads < 1 || cfg.d%cfg.heads != 0 || cfg.dff < 1 || cfg.layers < 1 {
 		panic("lm config")
 	}
 	if len(vecs) != cfg.words*cfg.d {
@@ -127,6 +129,9 @@ func (m *lm) dw(off, n int) []float32 { return m.g[off : off+n] }
 
 type example struct {
 	in, tgt []int
+	// param[i] >= 0 is the parameter index carried by a weight token.
+	// A negative entry, or a nil slice, means position i is a word.
+	param []int
 }
 
 type blockTape struct {
@@ -138,6 +143,7 @@ type blockTape struct {
 
 type lmTape struct {
 	ids    []int
+	param  []int
 	blocks []blockTape
 	lnf    lnTape
 	pred   []float32
@@ -159,6 +165,47 @@ func (m *lm) forward(ids []int) lmTape {
 		copy(x[i*d:(i+1)*d], m.vecs[id*d:(id+1)*d])
 	}
 	return m.forwardX(x, ids)
+}
+
+// forwardEx runs a window that may mix word tokens and weight tokens.
+// Weight tokens use the parameter index in ex.param. Their value channel
+// is the current parameter. Word tokens use ex.in.
+func (m *lm) forwardEx(ex example) lmTape {
+	if ex.param == nil {
+		return m.forward(ex.in)
+	}
+	t := len(ex.in)
+	if t == 0 || t > m.ctx || len(ex.param) != t || len(ex.tgt) != t {
+		panic("example length")
+	}
+	d := m.d
+	value := d - 1
+	x := make([]float32, t*d)
+	var code []float32
+	for i := range ex.in {
+		if ex.param[i] < 0 {
+			id := ex.in[i]
+			if id < 0 || id >= m.words {
+				panic("token id")
+			}
+			copy(x[i*d:(i+1)*d], m.vecs[id*d:(id+1)*d])
+			continue
+		}
+		pi := ex.param[i]
+		if pi < 0 || pi >= len(m.p) {
+			panic("parameter index")
+		}
+		if code == nil {
+			code = m.codes()
+		}
+		token := x[i*d : (i+1)*d]
+		copy(token, code[pi*d:(pi+1)*d])
+		token[value] = m.p[pi]
+	}
+	tp := m.forwardX(x, nil)
+	tp.ids = append([]int(nil), ex.in...)
+	tp.param = append([]int(nil), ex.param...)
+	return tp
 }
 
 // forwardX is the shared data path. x is t vectors of width d, with
@@ -252,91 +299,113 @@ func (m *lm) backwardPred(tp lmTape, dPred []float32) []float32 {
 	return dH
 }
 
-// reconstruct runs the parameter vector through the same path as word vectors.
-// The vector is cut into context-sized rows of width d. The target is detached.
-// Its gradient is not taken. Input gradients are added into m.g because the
-// input is the parameter vector. m.g is not cleared. The mean squared error
-// and the relative error are unscaled.
-func (m *lm) reconstruct(target []float32) (mse, rel float32) {
-	if len(target) != len(m.p) || len(m.p) == 0 {
-		panic("reconstruct target")
+// codes caches one word vector per parameter index. The value channel is 0.
+// The caller writes the parameter into that channel when building a token.
+func (m *lm) codes() []float32 {
+	if m.code != nil {
+		return m.code
 	}
 	d := m.d
-	n := len(m.p)
-	chunk := m.ctx * d
-	type span struct{ off, end int }
-	var spans []span
-	for off := 0; off < n; {
-		end := off + chunk
-		if end > n {
-			end = n
-		}
-		spans = append(spans, span{off, end})
-		off = end
+	code := make([]float32, len(m.p)*d)
+	for i := range m.p {
+		wordVector(strconv.Itoa(i), code[i*d:(i+1)*d])
 	}
-	inv := 2 / float32(n)
-	run := func(off, end int, gAE []float32) (sse, energy float32) {
-		wm := *m
-		wm.g = gAE
-		raw := end - off
-		t := (raw + d - 1) / d
-		x := make([]float32, t*d)
-		copy(x, m.p[off:end])
-		tp := wm.forwardX(x, nil)
-		dPred := make([]float32, len(x))
-		for i := 0; i < raw; i++ {
-			diff := tp.pred[i] - target[off+i]
-			sse += diff * diff
-			energy += target[off+i] * target[off+i]
-			dPred[i] = diff * inv
-		}
-		dH := wm.backwardPred(tp, dPred)
-		axpy(1, dH[:raw], gAE[off:end])
-		return sse, energy
+	m.code = code
+	return code
+}
+
+// batchLoss runs mixed windows. words and weights select which losses are
+// applied. The target is a detached copy of the parameters. Word-vector
+// gradients replace m.gVec. Transformer gradients accumulate into m.g.
+// The returned losses are means over the positions that contribute.
+func (m *lm) batchLoss(batch []example, target []float32, words, weights bool, rng *rand.Rand, nNeg int) (nll, mse, rel float32) {
+	for i := range m.gVec {
+		m.gVec[i] = 0
 	}
-	var sse, energy float32
-	if len(spans) == 1 {
-		sse, energy = run(spans[0].off, spans[0].end, m.g)
-	} else {
-		nwork := runtime.GOMAXPROCS(0)
-		if nwork > len(spans) {
-			nwork = len(spans)
-		}
-		partialG := make([][]float32, nwork)
-		partialSSE := make([]float32, nwork)
-		partialE := make([]float32, nwork)
-		var wg sync.WaitGroup
-		wg.Add(nwork)
-		for w := 0; w < nwork; w++ {
-			go func(w int) {
-				defer wg.Done()
-				gAE := make([]float32, len(m.g))
-				var ps, pe float32
-				for i := w; i < len(spans); i += nwork {
-					s, e := run(spans[i].off, spans[i].end, gAE)
-					ps += s
-					pe += e
-				}
-				partialG[w] = gAE
-				partialSSE[w] = ps
-				partialE[w] = pe
-			}(w)
-		}
-		wg.Wait()
-		for w := 0; w < nwork; w++ {
-			sse += partialSSE[w]
-			energy += partialE[w]
-			for i, v := range partialG[w] {
-				m.g[i] += v
+	nWord, nWeight := 0, 0
+	for _, ex := range batch {
+		for i := range ex.in {
+			if ex.param != nil && ex.param[i] >= 0 {
+				nWeight++
+			} else {
+				nWord++
 			}
 		}
 	}
-	mse = sse / float32(n)
+	if weights && nWeight > 0 && len(target) != len(m.p) {
+		panic("reconstruct target")
+	}
+	var invNLL, invMSE float32
+	if nWord > 0 {
+		invNLL = 1 / float32(nWord)
+	}
+	if nWeight > 0 {
+		invMSE = 2 / float32(nWeight)
+	}
+	var sumNLL, sse, energy float32
+	for _, ex := range batch {
+		tp := m.forwardEx(ex)
+		nl, ss, en := m.backwardEx(tp, ex.tgt, target, invNLL, invMSE, rng, nNeg, words, weights)
+		sumNLL += nl
+		sse += ss
+		energy += en
+	}
+	if nWord > 0 && words {
+		nll = sumNLL / float32(nWord)
+	}
+	if nWeight > 0 && weights {
+		mse = sse / float32(nWeight)
+	}
 	if energy == 0 {
-		return mse, 0
+		return nll, mse, 0
 	}
 	rel = fsqrt(sse / energy)
-	return mse, rel
+	return nll, mse, rel
+}
+
+// backwardEx backpropagates one mixed window.
+// Weight positions add mean squared error on the value channel.
+// Word positions add next-word loss against tgt. The returned sums are unnormalized.
+func (m *lm) backwardEx(tp lmTape, tgt []int, target []float32, invNLL, invMSE float32, rng *rand.Rand, nNeg int, words, weights bool) (nll, sse, energy float32) {
+	d := m.d
+	t := len(tp.pred) / d
+	if len(tp.ids) != t || len(tgt) != t {
+		panic("id length")
+	}
+	value := d - 1
+	scale := fsqrt(float32(d))
+	dPred := make([]float32, t*d)
+	for i := 0; i < t; i++ {
+		if tp.param != nil && tp.param[i] >= 0 {
+			if !weights {
+				continue
+			}
+			pi := tp.param[i]
+			diff := tp.pred[i*d+value] - target[pi]
+			sse += diff * diff
+			energy += target[pi] * target[pi]
+			dPred[i*d+value] = diff * invMSE
+			continue
+		}
+		if !words {
+			continue
+		}
+		pred := tp.pred[i*d : (i+1)*d]
+		classes := m.classes(tgt[i], rng, nNeg)
+		nll += m.scoreGrad(pred, dPred[i*d:(i+1)*d], tgt[i], classes, scale, invNLL)
+	}
+	dH := m.backwardPred(tp, dPred)
+	for i := 0; i < t; i++ {
+		if tp.param != nil && tp.param[i] >= 0 {
+			if weights {
+				m.g[tp.param[i]] += dH[i*d+value]
+			}
+			continue
+		}
+		id := tp.ids[i]
+		axpy(1, dH[i*d:(i+1)*d], m.gVec[id*d:(id+1)*d])
+	}
+	return nll, sse, energy
 }
 
 // classes is the target followed by other word ids. nNeg <= 0, or a request
@@ -414,16 +483,20 @@ func (m *lm) scoreGrad(pred, dPred []float32, tgt int, classes []int, scale, inv
 	return max + flog(sum) - tgtScore
 }
 
-// normalizeVecs puts every word vector back on the unit sphere.
+// normalizeVecs puts the direction of every word vector back on the unit
+// sphere and clears the value channel.
 func (m *lm) normalizeVecs() {
 	d := m.d
+	last := d - 1
 	for i := 0; i < m.words; i++ {
 		row := m.vecs[i*d : (i+1)*d]
-		sum := sumsq(row)
+		dir := row[:last]
+		sum := sumsq(dir)
+		row[last] = 0
 		if sum == 0 {
 			continue
 		}
-		scale(1/fsqrt(sum), row)
+		scale(1/fsqrt(sum), dir)
 	}
 }
 

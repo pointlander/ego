@@ -10,22 +10,16 @@ import (
 	"strings"
 )
 
-// learn runs one joint update and returns the losses from before each part.
-// Reconstruction runs first, on the same path as the language model, and
-// takes its own clipped step so the two losses do not share one clip.
-// The language loss then takes a second step. Word vectors take their own
-// step and return to the unit sphere.
+// learn runs one joint update on mixed windows and returns the losses.
+// Word tokens and weight tokens share one forward, one backward, and one
+// clipped parameter step. Word vectors take their own step and return to
+// the unit sphere.
 func learn(net *lm, opt, vecOpt *adam, batch []example, lr float32, rng *rand.Rand, nNeg int) (nll, mse, rel float32) {
 	target := append([]float32(nil), net.p...)
 	for i := range net.g {
 		net.g[i] = 0
 	}
-	mse, rel = net.reconstruct(target)
-	opt.stepPlain(net.p, net.g, lr)
-	for i := range net.g {
-		net.g[i] = 0
-	}
-	nll = net.nll(batch, rng, nNeg)
+	nll, mse, rel = net.batchLoss(batch, target, true, true, rng, nNeg)
 	opt.stepPlain(net.p, net.g, lr)
 	vecOpt.stepPlain(net.vecs, net.gVec, lr)
 	net.normalizeVecs()
@@ -79,6 +73,49 @@ func nextBatch(data []int, pos *int, ctx, n int) []example {
 		}
 		batch[i] = example{in: in, tgt: tgt}
 		*pos += ctx
+	}
+	return batch
+}
+
+// nextMixed reads n windows. Even positions are words and odd positions are
+// successive parameters, wrapping at nParam. The text cursor advances by the
+// number of words placed. Each word's target is the next text token.
+func nextMixed(data []int, textPos, weightPos *int, ctx, n, nParam int) []example {
+	nWord := (ctx + 1) / 2
+	need := nWord + 1
+	if len(data) < need {
+		panic("corpus shorter than the context")
+	}
+	if nParam < 1 {
+		panic("parameters")
+	}
+	batch := make([]example, n)
+	for i := 0; i < n; i++ {
+		if *textPos+need > len(data) {
+			*textPos = 0
+		}
+		in := make([]int, ctx)
+		tgt := make([]int, ctx)
+		param := make([]int, ctx)
+		wi := 0
+		for j := 0; j < ctx; j++ {
+			if j%2 == 0 {
+				in[j] = data[*textPos+wi]
+				tgt[j] = data[*textPos+wi+1]
+				param[j] = -1
+				wi++
+			} else {
+				in[j] = -1
+				tgt[j] = -1
+				param[j] = *weightPos
+				*weightPos++
+				if *weightPos >= nParam {
+					*weightPos = 0
+				}
+			}
+		}
+		batch[i] = example{in: in, tgt: tgt, param: param}
+		*textPos += nWord
 	}
 	return batch
 }
