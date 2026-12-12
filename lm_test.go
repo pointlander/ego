@@ -87,12 +87,12 @@ func TestJointLearnsPattern(t *testing.T) {
 	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
 	data := []int{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
-	var pos int
-	first, _, _ := learn(net, opt, vecOpt, nextBatch(data, &pos, net.ctx, 4), 1e-2, rng, 0)
+	var textPos, weightPos int
+	first, _, _ := learn(net, opt, vecOpt, nextMixed(data, &textPos, &weightPos, net.ctx, 4, len(net.p)), 1e-2, rng, 0)
 	var last float32
-	pos = 0
+	textPos = 0
 	for range 40 {
-		batch := nextBatch(data, &pos, net.ctx, 4)
+		batch := nextMixed(data, &textPos, &weightPos, net.ctx, 4, len(net.p))
 		var mse, rel float32
 		last, mse, rel = learn(net, opt, vecOpt, batch, 1e-2, rng, 0)
 		if math.IsNaN(float64(last)) || math.IsNaN(float64(mse)) || math.IsNaN(float64(rel)) {
@@ -130,14 +130,17 @@ func TestSharedPath(t *testing.T) {
 func TestReconstructGradient(t *testing.T) {
 	cfg := lmConfig{words: 3, ctx: 4, d: 4, heads: 2, dff: 4, layers: 1}
 	m := newLM(cfg, unitVecs(3, 4, 1), rand.New(rand.NewSource(1)))
+	data := []int{0, 1, 2, 0, 1, 2}
+	var textPos, weightPos int
+	probe := nextMixed(data, &textPos, &weightPos, m.ctx, 1, len(m.p))
 	target := append([]float32(nil), m.p...)
 	for i := range m.g {
 		m.g[i] = 0
 	}
-	m.reconstruct(target)
+	m.batchLoss(probe, target, false, true, nil, 0)
 	got := append([]float32(nil), m.g...)
 	checkGrad(t, "reconstruct", m.p, got, func() float32 {
-		mse, _ := m.reconstruct(target)
+		_, mse, _ := m.batchLoss(probe, target, false, true, nil, 0)
 		return mse
 	})
 }
@@ -146,22 +149,58 @@ func TestReconstructFalls(t *testing.T) {
 	cfg := lmConfig{words: 3, ctx: 4, d: 4, heads: 2, dff: 8, layers: 1}
 	m := newLM(cfg, unitVecs(3, 4, 1), rand.New(rand.NewSource(1)))
 	opt := newAdam(len(m.p))
-	target := append([]float32(nil), m.p...)
-	for i := range m.g {
-		m.g[i] = 0
+	data := []int{0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2}
+	nWeight := m.ctx / 2
+	if len(m.p)%nWeight != 0 {
+		t.Fatalf("parameter count %d", len(m.p))
 	}
-	first, _ := m.reconstruct(target)
-	var last float32
-	for range 200 {
-		target = append(target[:0], m.p...)
+	// Each step scores every parameter, mixed into the word windows.
+	nWin := len(m.p) / nWeight
+	var probeText, probeWeight int
+	probe := nextMixed(data, &probeText, &probeWeight, m.ctx, nWin, len(m.p))
+	recon := func() float32 {
+		target := append([]float32(nil), m.p...)
+		_, mse, _ := m.batchLoss(probe, target, false, true, nil, 0)
+		return mse
+	}
+	first := recon()
+	var textPos, weightPos int
+	for range 400 {
+		target := append([]float32(nil), m.p...)
 		for i := range m.g {
 			m.g[i] = 0
 		}
-		last, _ = m.reconstruct(target)
+		batch := nextMixed(data, &textPos, &weightPos, m.ctx, nWin, len(m.p))
+		m.batchLoss(batch, target, false, true, nil, 0)
 		opt.stepPlain(m.p, m.g, 1e-2)
 	}
+	last := recon()
 	if last >= first*0.7 {
 		t.Fatalf("reconstruction did not fall: start %.6f end %.6f", first, last)
+	}
+}
+
+func TestMixedWindow(t *testing.T) {
+	data := []int{0, 1, 2, 3, 0, 1, 2, 3}
+	var textPos, weightPos int
+	batch := nextMixed(data, &textPos, &weightPos, 4, 1, 10)
+	if len(batch) != 1 {
+		t.Fatalf("batch %d", len(batch))
+	}
+	ex := batch[0]
+	wantIn := []int{0, -1, 1, -1}
+	wantTgt := []int{1, -1, 2, -1}
+	wantParam := []int{-1, 0, -1, 1}
+	if len(ex.in) != len(wantIn) || len(ex.tgt) != len(wantTgt) || len(ex.param) != len(wantParam) {
+		t.Fatalf("len in %d tgt %d param %d", len(ex.in), len(ex.tgt), len(ex.param))
+	}
+	for i := range wantIn {
+		if ex.in[i] != wantIn[i] || ex.tgt[i] != wantTgt[i] || ex.param[i] != wantParam[i] {
+			t.Fatalf("pos %d in %d tgt %d param %d", i, ex.in[i], ex.tgt[i], ex.param[i])
+		}
+	}
+	if textPos != 2 || weightPos != 2 {
+		t.Fatalf("cursors text %d weight %d", textPos, weightPos)
 	}
 }
 
@@ -211,6 +250,9 @@ func TestWordVectors(t *testing.T) {
 	// The squared norm of a float32 unit vector is off by about one ulp.
 	if math.Abs(float64(norm-1)) > 1e-6 {
 		t.Fatalf("norm %.10g err %.10g", norm, norm-1)
+	}
+	if a[len(a)-1] != 0 {
+		t.Fatal("value channel")
 	}
 	wordVector("kings", b)
 	var same int
@@ -269,19 +311,55 @@ func lmLoss(m *lm, ex example) float32 {
 	return nll / float32(len(ex.tgt))
 }
 
+func TestWeightCode(t *testing.T) {
+	cfg := lmConfig{words: 2, ctx: 4, d: 4, heads: 2, dff: 4, layers: 1}
+	m := newLM(cfg, unitVecs(2, 4, 1), rand.New(rand.NewSource(1)))
+	code := m.codes()
+	if len(code) != len(m.p)*m.d {
+		t.Fatalf("codes %d", len(code))
+	}
+	check := func(i int) {
+		t.Helper()
+		row := code[i*m.d : (i+1)*m.d]
+		if row[m.d-1] != 0 {
+			t.Fatalf("index %d value channel %.6g", i, row[m.d-1])
+		}
+		var n float32
+		for _, v := range row[:m.d-1] {
+			n += v * v
+		}
+		if math.Abs(float64(n-1)) > 1e-5 {
+			t.Fatalf("index %d norm %.8g", i, n)
+		}
+	}
+	check(0)
+	check(len(m.p) - 1)
+	same := true
+	for j := 0; j < m.d-1; j++ {
+		if code[j] != code[m.d+j] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatal("parameter codes repeat")
+	}
+}
+
 func unitVecs(words, d int, seed int64) []float32 {
 	rng := rand.New(rand.NewSource(seed))
 	v := make([]float32, words*d)
 	for w := 0; w < words; w++ {
 		row := v[w*d : (w+1)*d]
+		dir := row[:d-1]
 		var sum float32
-		for j := range row {
-			row[j] = float32(rng.NormFloat64())
-			sum += row[j] * row[j]
+		for j := range dir {
+			dir[j] = float32(rng.NormFloat64())
+			sum += dir[j] * dir[j]
 		}
 		inv := 1 / fsqrt(sum)
-		for j := range row {
-			row[j] *= inv
+		for j := range dir {
+			dir[j] *= inv
 		}
 	}
 	return v

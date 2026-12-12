@@ -111,23 +111,30 @@ func buildVocab(pieces []string, size, width int) *lexicon {
 	return lex
 }
 
-// wordVector writes the initial unit vector for s. Training moves it.
+// wordVector writes the initial vector for s. Training moves the direction.
+// The leading coordinates are a unit vector. The last coordinate is the
+// value channel and stays 0, matching a weight token with the weight removed.
 func wordVector(s string, dst []float32) {
+	if len(dst) < 2 {
+		panic("vector width")
+	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(s))
 	rng := rand.New(rand.NewSource(int64(h.Sum64())))
+	dir := dst[:len(dst)-1]
 	var sum float32
-	for i := range dst {
+	for i := range dir {
 		v := float32(rng.NormFloat64())
-		dst[i] = v
+		dir[i] = v
 		sum += v * v
 	}
+	dst[len(dst)-1] = 0
 	if sum == 0 {
 		return
 	}
 	inv := 1 / fsqrt(sum)
-	for i := range dst {
-		dst[i] *= inv
+	for i := range dir {
+		dir[i] *= inv
 	}
 }
 
