@@ -82,28 +82,86 @@ func TestLMLearnsPattern(t *testing.T) {
 
 func TestJointLearnsPattern(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	ae := newModel(rng)
 	cfg := lmConfig{words: 4, ctx: 4, d: 8, heads: 2, dff: 16, layers: 2}
 	net := newLM(cfg, unitVecs(4, 8, 2), rng)
-	aeOpt := newAdam(len(ae.p))
-	lmOpt := newAdam(len(net.p))
+	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
-	wScale := weightScale(ae, net)
 	data := []int{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
 	var pos int
-	first, _, _, _ := learn(ae, aeOpt, net, lmOpt, vecOpt, nextBatch(data, &pos, net.ctx, 4), wScale, 1e-3, 1e-2, rng, 0)
+	first, _, _ := learn(net, opt, vecOpt, nextBatch(data, &pos, net.ctx, 4), 1e-2, rng, 0)
 	var last float32
 	pos = 0
 	for range 40 {
 		batch := nextBatch(data, &pos, net.ctx, 4)
-		var self, w float32
-		last, self, w, _ = learn(ae, aeOpt, net, lmOpt, vecOpt, batch, wScale, 1e-3, 1e-2, rng, 0)
-		if math.IsNaN(float64(last)) || math.IsNaN(float64(self)) || math.IsNaN(float64(w)) {
+		var mse, rel float32
+		last, mse, rel = learn(net, opt, vecOpt, batch, 1e-2, rng, 0)
+		if math.IsNaN(float64(last)) || math.IsNaN(float64(mse)) || math.IsNaN(float64(rel)) {
 			t.Fatal("diverged")
 		}
 	}
 	if last >= first*0.85 {
 		t.Fatalf("joint word-vector loss did not fall: start %.4f end %.4f", first, last)
+	}
+}
+
+func TestSharedPath(t *testing.T) {
+	cfg := shakespeareConfig(4)
+	if cfg.d != 64 {
+		t.Fatalf("width %d", cfg.d)
+	}
+	m := newLM(cfg, unitVecs(4, 64, 1), rand.New(rand.NewSource(1)))
+	ids := []int{1, 2, 0}
+	tp := m.forward(ids)
+	if len(tp.pred) != len(ids)*64 {
+		t.Fatalf("pred %d", len(tp.pred))
+	}
+	x := make([]float32, len(ids)*64)
+	for i, id := range ids {
+		copy(x[i*64:(i+1)*64], m.vecs[id*64:(id+1)*64])
+	}
+	got := m.forwardX(x, ids)
+	for i := range tp.pred {
+		if tp.pred[i] != got.pred[i] {
+			t.Fatalf("path %d", i)
+		}
+	}
+}
+
+func TestReconstructGradient(t *testing.T) {
+	cfg := lmConfig{words: 3, ctx: 4, d: 4, heads: 2, dff: 4, layers: 1}
+	m := newLM(cfg, unitVecs(3, 4, 1), rand.New(rand.NewSource(1)))
+	target := append([]float32(nil), m.p...)
+	for i := range m.g {
+		m.g[i] = 0
+	}
+	m.reconstruct(target)
+	got := append([]float32(nil), m.g...)
+	checkGrad(t, "reconstruct", m.p, got, func() float32 {
+		mse, _ := m.reconstruct(target)
+		return mse
+	})
+}
+
+func TestReconstructFalls(t *testing.T) {
+	cfg := lmConfig{words: 3, ctx: 4, d: 4, heads: 2, dff: 8, layers: 1}
+	m := newLM(cfg, unitVecs(3, 4, 1), rand.New(rand.NewSource(1)))
+	opt := newAdam(len(m.p))
+	target := append([]float32(nil), m.p...)
+	for i := range m.g {
+		m.g[i] = 0
+	}
+	first, _ := m.reconstruct(target)
+	var last float32
+	for range 200 {
+		target = append(target[:0], m.p...)
+		for i := range m.g {
+			m.g[i] = 0
+		}
+		last, _ = m.reconstruct(target)
+		opt.stepPlain(m.p, m.g, 1e-2)
+	}
+	if last >= first*0.7 {
+		t.Fatalf("reconstruction did not fall: start %.6f end %.6f", first, last)
 	}
 }
 

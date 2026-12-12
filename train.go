@@ -10,57 +10,26 @@ import (
 	"strings"
 )
 
-// learn runs one joint update and returns the losses from before it.
-// The autoencoder takes its self-reconstruction step first. A second step
-// reconstructs the transformer weights and applies the word-vector loss.
-// Splitting the steps keeps the self-reconstruction gradient intact when it
-// is clipped. Word vectors take their own step and are returned to the unit sphere.
-func learn(ae *model, aeOpt *adam, net *lm, lmOpt, vecOpt *adam, batch []example, wScale, aeLR, lmLR float32, rng *rand.Rand, nNeg int) (nll, selfMSE, weightMSE, weightRel float32) {
-	selfMSE = ae.backward(ae.forward())
-	aeOpt.step(ae, aeLR)
-	for i := range ae.g {
-		ae.g[i] = 0
-	}
+// learn runs one joint update and returns the losses from before each part.
+// Reconstruction runs first, on the same path as the language model, and
+// takes its own clipped step so the two losses do not share one clip.
+// The language loss then takes a second step. Word vectors take their own
+// step and return to the unit sphere.
+func learn(net *lm, opt, vecOpt *adam, batch []example, lr float32, rng *rand.Rand, nNeg int) (nll, mse, rel float32) {
+	target := append([]float32(nil), net.p...)
 	for i := range net.g {
 		net.g[i] = 0
 	}
-	weightMSE, weightRel = ae.encodeAll(net.p, net.g, wScale)
+	mse, rel = net.reconstruct(target)
+	opt.stepPlain(net.p, net.g, lr)
+	for i := range net.g {
+		net.g[i] = 0
+	}
 	nll = net.nll(batch, rng, nNeg)
-	aeOpt.step(ae, aeLR)
-	lmOpt.stepPlain(net.p, net.g, lmLR)
-	vecOpt.stepPlain(net.vecs, net.gVec, lmLR)
+	opt.stepPlain(net.p, net.g, lr)
+	vecOpt.stepPlain(net.vecs, net.gVec, lr)
 	net.normalizeVecs()
-	return nll, selfMSE, weightMSE, weightRel
-}
-
-// weightScale balances the autoencoder's two reconstruction gradients.
-// The language model has many more parameters than the autoencoder, so an
-// unscaled reconstruction would swamp the self-reconstruction term.
-func weightScale(ae *model, net *lm) float32 {
-	_ = ae.backward(ae.forward())
-	selfNorm := fsqrt(dot(ae.g, ae.g))
-	for i := range ae.g {
-		ae.g[i] = 0
-	}
-	for i := range net.g {
-		net.g[i] = 0
-	}
-	_, _ = ae.encodeAll(net.p, net.g, 1)
-	lmNorm := fsqrt(dot(ae.g, ae.g))
-	for i := range ae.g {
-		ae.g[i] = 0
-	}
-	for i := range net.g {
-		net.g[i] = 0
-	}
-	if lmNorm == 0 {
-		return 1
-	}
-	return selfNorm / lmNorm
-}
-
-func dot(a, b []float32) float32 {
-	return dot32(a, b)
+	return nll, mse, rel
 }
 
 func loadCorpus(path string) ([]byte, error) {

@@ -6,7 +6,9 @@ package main
 
 import (
 	"math/rand"
+	"runtime"
 	"slices"
+	"sync"
 )
 
 // vecWidth is the width of each word vector in the Shakespeare model.
@@ -20,15 +22,18 @@ type lmConfig struct {
 	words, ctx, d, heads, dff, layers int
 }
 
+// shakespeareConfig is the model trained on pg100.txt.
+// Word vectors and weight tokens both enter and leave as 64 floats.
 func shakespeareConfig(words int) lmConfig {
 	return lmConfig{words: words, ctx: 64, d: vecWidth, heads: 4, dff: 256, layers: 2}
 }
 
-// lm is a word-vector transformer language model.
-// Each word is a unit vector of width d. The network reads those vectors
-// and scores the next word by a dot product with its vector. There is no
-// vocabulary-sized matrix. The transformer weights are autoencoded. The
-// word vectors are trained with the language loss and kept on the unit sphere.
+// lm is a word-vector transformer that reconstructs its own weights.
+// Word vectors and slices of the parameter vector share one path: d floats
+// in, the causal stack, d floats out. The Shakespeare model uses width 64.
+// The language loss scores the next word by a dot product. There is no
+// vocabulary-sized matrix. Word vectors stay outside the reconstructed
+// parameter vector, train with the language loss, and stay on the unit sphere.
 type lm struct {
 	words, ctx, d, heads, dff int
 	p, g                      []float32
@@ -138,14 +143,48 @@ type lmTape struct {
 	pred   []float32
 }
 
-// forward runs one window. len(ids) is at most the context length.
+// forward runs one window of word ids through the shared vector path.
+// len(ids) is at most the context length.
 func (m *lm) forward(ids []int) lmTape {
 	t := len(ids)
 	if t == 0 || t > m.ctx {
 		panic("context length")
 	}
 	d := m.d
-	h := m.embed(ids)
+	x := make([]float32, t*d)
+	for i, id := range ids {
+		if id < 0 || id >= m.words {
+			panic("token id")
+		}
+		copy(x[i*d:(i+1)*d], m.vecs[id*d:(id+1)*d])
+	}
+	return m.forwardX(x, ids)
+}
+
+// forwardX is the shared data path. x is t vectors of width d, with
+// t at most the context length. Each vector is added to that step's
+// position vector and run through the causal stack. The output has the
+// same shape as x. ids is kept for the language-model backward; weight
+// reconstruction passes nil.
+func (m *lm) forwardX(x []float32, ids []int) lmTape {
+	d := m.d
+	if d < 1 || len(x)%d != 0 {
+		panic("vector width")
+	}
+	t := len(x) / d
+	if t == 0 || t > m.ctx {
+		panic("context length")
+	}
+	if ids != nil && len(ids) != t {
+		panic("id length")
+	}
+	h := make([]float32, len(x))
+	pos := m.w(m.pos, m.ctx*d)
+	for i := 0; i < t; i++ {
+		row := h[i*d : (i+1)*d]
+		copy(row, x[i*d:(i+1)*d])
+		axpy(1, pos[i*d:(i+1)*d], row)
+	}
 	blocks := make([]blockTape, len(m.layers))
 	for li, layer := range m.layers {
 		n1 := lnForward(h, m.w(layer.ln1w, d), m.w(layer.ln1b, d), t, d)
@@ -162,21 +201,6 @@ func (m *lm) forward(ids []int) lmTape {
 	nf := lnForward(h, m.w(m.lnfw, d), m.w(m.lnfb, d), t, d)
 	pred := mul(nf.y, m.w(m.out, d*d), t, d, d)
 	return lmTape{ids: append([]int(nil), ids...), blocks: blocks, lnf: nf, pred: pred}
-}
-
-func (m *lm) embed(ids []int) []float32 {
-	t, d := len(ids), m.d
-	x := make([]float32, t*d)
-	pos := m.w(m.pos, m.ctx*d)
-	for i, id := range ids {
-		if id < 0 || id >= m.words {
-			panic("token id")
-		}
-		row := x[i*d : (i+1)*d]
-		copy(row, m.vecs[id*d:(id+1)*d])
-		axpy(1, pos[i*d:(i+1)*d], row)
-	}
-	return x
 }
 
 // backward accumulates the gradient of the mean next-word loss.
@@ -198,21 +222,121 @@ func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg in
 		nll += m.scoreGrad(pred, dPred[i*d:(i+1)*d], tgt[i], classes, scale, inv)
 	}
 
+	dH := m.backwardPred(tp, dPred)
+	for i := 0; i < t; i++ {
+		id := tp.ids[i]
+		axpy(1, dH[i*d:(i+1)*d], m.gVec[id*d:(id+1)*d])
+	}
+	return nll
+}
+
+// backwardPred backpropagates a gradient on the output vectors through the
+// shared stack. The result is the gradient at the input vectors, before
+// position is added. Position gradients are added into m.g.
+func (m *lm) backwardPred(tp lmTape, dPred []float32) []float32 {
+	d := m.d
+	if len(dPred) == 0 || len(dPred)%d != 0 || len(dPred) != len(tp.pred) {
+		panic("pred gradient")
+	}
+	t := len(dPred) / d
 	dNf := make([]float32, t*d)
 	mulBackward(tp.lnf.y, m.w(m.out, d*d), dPred, t, d, d, dNf, m.dw(m.out, d*d))
 	dH := lnBackward(tp.lnf, m.w(m.lnfw, d), m.dw(m.lnfw, d), m.dw(m.lnfb, d), dNf)
 	for li := len(m.layers) - 1; li >= 0; li-- {
 		dH = m.backwardBlock(m.layers[li], tp.blocks[li], dH)
 	}
-
 	gPos := m.dw(m.pos, m.ctx*d)
 	for i := 0; i < t; i++ {
-		id := tp.ids[i]
-		row := dH[i*d : (i+1)*d]
-		axpy(1, row, gPos[i*d:(i+1)*d])
-		axpy(1, row, m.gVec[id*d:(id+1)*d])
+		axpy(1, dH[i*d:(i+1)*d], gPos[i*d:(i+1)*d])
 	}
-	return nll
+	return dH
+}
+
+// reconstruct runs the parameter vector through the same path as word vectors.
+// The vector is cut into context-sized rows of width d. The target is detached.
+// Its gradient is not taken. Input gradients are added into m.g because the
+// input is the parameter vector. m.g is not cleared. The mean squared error
+// and the relative error are unscaled.
+func (m *lm) reconstruct(target []float32) (mse, rel float32) {
+	if len(target) != len(m.p) || len(m.p) == 0 {
+		panic("reconstruct target")
+	}
+	d := m.d
+	n := len(m.p)
+	chunk := m.ctx * d
+	type span struct{ off, end int }
+	var spans []span
+	for off := 0; off < n; {
+		end := off + chunk
+		if end > n {
+			end = n
+		}
+		spans = append(spans, span{off, end})
+		off = end
+	}
+	inv := 2 / float32(n)
+	run := func(off, end int, gAE []float32) (sse, energy float32) {
+		wm := *m
+		wm.g = gAE
+		raw := end - off
+		t := (raw + d - 1) / d
+		x := make([]float32, t*d)
+		copy(x, m.p[off:end])
+		tp := wm.forwardX(x, nil)
+		dPred := make([]float32, len(x))
+		for i := 0; i < raw; i++ {
+			diff := tp.pred[i] - target[off+i]
+			sse += diff * diff
+			energy += target[off+i] * target[off+i]
+			dPred[i] = diff * inv
+		}
+		dH := wm.backwardPred(tp, dPred)
+		axpy(1, dH[:raw], gAE[off:end])
+		return sse, energy
+	}
+	var sse, energy float32
+	if len(spans) == 1 {
+		sse, energy = run(spans[0].off, spans[0].end, m.g)
+	} else {
+		nwork := runtime.GOMAXPROCS(0)
+		if nwork > len(spans) {
+			nwork = len(spans)
+		}
+		partialG := make([][]float32, nwork)
+		partialSSE := make([]float32, nwork)
+		partialE := make([]float32, nwork)
+		var wg sync.WaitGroup
+		wg.Add(nwork)
+		for w := 0; w < nwork; w++ {
+			go func(w int) {
+				defer wg.Done()
+				gAE := make([]float32, len(m.g))
+				var ps, pe float32
+				for i := w; i < len(spans); i += nwork {
+					s, e := run(spans[i].off, spans[i].end, gAE)
+					ps += s
+					pe += e
+				}
+				partialG[w] = gAE
+				partialSSE[w] = ps
+				partialE[w] = pe
+			}(w)
+		}
+		wg.Wait()
+		for w := 0; w < nwork; w++ {
+			sse += partialSSE[w]
+			energy += partialE[w]
+			for i, v := range partialG[w] {
+				m.g[i] += v
+			}
+		}
+	}
+	mse = sse / float32(n)
+	if energy == 0 {
+		return mse, 0
+	}
+	rel = fsqrt(sse / energy)
+	return mse, rel
 }
 
 // classes is the target followed by other word ids. nNeg <= 0, or a request
