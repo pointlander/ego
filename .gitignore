@@ -1,0 +1,14 @@
+# go build writes this binary next to the sources
+/ego
+
+# go test -c
+*.test
+
+# coverage profiles
+*.out
+
+# cgo and plugin artifacts
+*.exe
+*.dll
+*.so
+*.dylib
