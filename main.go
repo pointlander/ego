@@ -50,7 +50,7 @@ func main() {
 		for i := range net.g {
 			net.g[i] = 0
 		}
-		mse, rel := net.reconstruct(target)
+		mse, rel := net.reconstruct(target, parameterRows(len(net.p), net.d, rng))
 		if math.IsNaN(float64(mse)) {
 			fmt.Printf("warmup %d diverged\n", step)
 			os.Exit(1)

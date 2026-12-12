@@ -134,10 +134,40 @@ func TestReconstructGradient(t *testing.T) {
 	for i := range m.g {
 		m.g[i] = 0
 	}
-	m.reconstruct(target)
+	m.reconstruct(target, nil)
 	got := append([]float32(nil), m.g...)
 	checkGrad(t, "reconstruct", m.p, got, func() float32 {
-		mse, _ := m.reconstruct(target)
+		mse, _ := m.reconstruct(target, nil)
+		return mse
+	})
+}
+
+func TestReconstructShuffleGradient(t *testing.T) {
+	cfg := lmConfig{words: 3, ctx: 4, d: 4, heads: 2, dff: 4, layers: 1}
+	m := newLM(cfg, unitVecs(3, 4, 1), rand.New(rand.NewSource(1)))
+	order := parameterRows(len(m.p), m.d, rand.New(rand.NewSource(2)))
+	seen := make([]bool, len(order))
+	identity := true
+	for i, tok := range order {
+		if tok != i {
+			identity = false
+		}
+		if tok < 0 || tok >= len(order) || seen[tok] {
+			t.Fatalf("row %d", tok)
+		}
+		seen[tok] = true
+	}
+	if identity {
+		t.Fatal("row order did not change")
+	}
+	target := append([]float32(nil), m.p...)
+	for i := range m.g {
+		m.g[i] = 0
+	}
+	m.reconstruct(target, order)
+	got := append([]float32(nil), m.g...)
+	checkGrad(t, "shuffled reconstruct", m.p, got, func() float32 {
+		mse, _ := m.reconstruct(target, order)
 		return mse
 	})
 }
@@ -150,14 +180,14 @@ func TestReconstructFalls(t *testing.T) {
 	for i := range m.g {
 		m.g[i] = 0
 	}
-	first, _ := m.reconstruct(target)
+	first, _ := m.reconstruct(target, nil)
 	var last float32
 	for range 200 {
 		target = append(target[:0], m.p...)
 		for i := range m.g {
 			m.g[i] = 0
 		}
-		last, _ = m.reconstruct(target)
+		last, _ = m.reconstruct(target, nil)
 		opt.stepPlain(m.p, m.g, 1e-2)
 	}
 	if last >= first*0.7 {

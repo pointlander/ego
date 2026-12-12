@@ -253,50 +253,80 @@ func (m *lm) backwardPred(tp lmTape, dPred []float32) []float32 {
 }
 
 // reconstruct runs the parameter vector through the same path as word vectors.
-// The vector is cut into context-sized rows of width d. The target is detached.
-// Its gradient is not taken. Input gradients are added into m.g because the
-// input is the parameter vector. m.g is not cleared. The mean squared error
-// and the relative error are unscaled.
-func (m *lm) reconstruct(target []float32) (mse, rel float32) {
+// The vector is cut into rows of width d. order is a permutation of those
+// rows; a nil order keeps index order. The target is detached. Its gradient
+// is not taken. Input gradients are added into m.g because the input is the
+// parameter vector. m.g is not cleared. The mean squared error and the
+// relative error are unscaled.
+func (m *lm) reconstruct(target []float32, order []int) (mse, rel float32) {
 	if len(target) != len(m.p) || len(m.p) == 0 {
 		panic("reconstruct target")
 	}
 	d := m.d
 	n := len(m.p)
-	chunk := m.ctx * d
-	type span struct{ off, end int }
-	var spans []span
-	for off := 0; off < n; {
-		end := off + chunk
-		if end > n {
-			end = n
+	nTok := (n + d - 1) / d
+	if order == nil {
+		order = make([]int, nTok)
+		for i := range order {
+			order[i] = i
 		}
-		spans = append(spans, span{off, end})
-		off = end
+	} else if len(order) != nTok {
+		panic("row order")
+	}
+	for _, tok := range order {
+		if tok < 0 || tok >= nTok {
+			panic("row order")
+		}
+	}
+	type span struct{ at, n int }
+	var spans []span
+	for at := 0; at < nTok; {
+		nwin := m.ctx
+		if at+nwin > nTok {
+			nwin = nTok - at
+		}
+		spans = append(spans, span{at, nwin})
+		at += nwin
 	}
 	inv := 2 / float32(n)
-	run := func(off, end int, gAE []float32) (sse, energy float32) {
+	run := func(at, nwin int, gAE []float32) (sse, energy float32) {
 		wm := *m
 		wm.g = gAE
-		raw := end - off
-		t := (raw + d - 1) / d
-		x := make([]float32, t*d)
-		copy(x, m.p[off:end])
+		x := make([]float32, nwin*d)
+		src := make([]int, nwin)
+		raw := make([]int, nwin)
+		for ti := 0; ti < nwin; ti++ {
+			begin := order[at+ti] * d
+			end := begin + d
+			if end > n {
+				end = n
+			}
+			src[ti] = begin
+			raw[ti] = end - begin
+			copy(x[ti*d:ti*d+raw[ti]], m.p[begin:end])
+		}
 		tp := wm.forwardX(x, nil)
 		dPred := make([]float32, len(x))
-		for i := 0; i < raw; i++ {
-			diff := tp.pred[i] - target[off+i]
-			sse += diff * diff
-			energy += target[off+i] * target[off+i]
-			dPred[i] = diff * inv
+		for ti := 0; ti < nwin; ti++ {
+			base := ti * d
+			for j := 0; j < raw[ti]; j++ {
+				idx := src[ti] + j
+				diff := tp.pred[base+j] - target[idx]
+				sse += diff * diff
+				energy += target[idx] * target[idx]
+				dPred[base+j] = diff * inv
+			}
 		}
 		dH := wm.backwardPred(tp, dPred)
-		axpy(1, dH[:raw], gAE[off:end])
+		for ti := 0; ti < nwin; ti++ {
+			base := ti * d
+			axpy(1, dH[base:base+raw[ti]], gAE[src[ti]:src[ti]+raw[ti]])
+		}
 		return sse, energy
 	}
 	var sse, energy float32
 	if len(spans) == 1 {
-		sse, energy = run(spans[0].off, spans[0].end, m.g)
+		sse, energy = run(spans[0].at, spans[0].n, m.g)
 	} else {
 		nwork := runtime.GOMAXPROCS(0)
 		if nwork > len(spans) {
@@ -313,7 +343,7 @@ func (m *lm) reconstruct(target []float32) (mse, rel float32) {
 				gAE := make([]float32, len(m.g))
 				var ps, pe float32
 				for i := w; i < len(spans); i += nwork {
-					s, e := run(spans[i].off, spans[i].end, gAE)
+					s, e := run(spans[i].at, spans[i].n, gAE)
 					ps += s
 					pe += e
 				}

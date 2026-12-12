@@ -4,7 +4,7 @@ Ego trains a word-vector transformer on Shakespeare's works. The same network re
 
 Word vectors and rows of the parameter vector are sequences of 64 floats. Both go through one causal stack: a position vector is added, then two pre-norm blocks, a final layer norm, and a map back to 64 floats. Each block is layer norm, causal self-attention, a residual, layer norm, a GELU feed-forward layer, and a residual. The Shakespeare configuration is context 64, width 64, 4 heads, feed-forward width 256, and 2 layers.
 
-The language loss scores the next word by a scaled dot product with that word's vector. Every distinct token has a vector. Those vectors stay outside the reconstructed parameter vector, train with the language loss, and are projected back onto the unit sphere. Reconstruction packs the parameter vector into rows of 64 and measures mean squared error against a detached copy of those parameters.
+The language loss scores the next word by a scaled dot product with that word's vector. Every distinct token has a vector. Those vectors stay outside the reconstructed parameter vector, train with the language loss, and are projected back onto the unit sphere. Reconstruction packs the parameter vector into rows of 64, shuffles the row order, and measures mean squared error against a detached copy of those parameters.
 
 Arithmetic is float32. Matrix products, dots, and Adam use the portable `simd` package.
 

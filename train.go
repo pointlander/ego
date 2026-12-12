@@ -11,16 +11,16 @@ import (
 )
 
 // learn runs one joint update and returns the losses from before each part.
-// Reconstruction runs first, on the same path as the language model, and
-// takes its own clipped step so the two losses do not share one clip.
-// The language loss then takes a second step. Word vectors take their own
-// step and return to the unit sphere.
+// Reconstruction runs first, on the same path as the language model, with
+// the parameter rows in random order. It takes its own clipped step so the
+// two losses do not share one clip. The language loss then takes a second
+// step. Word vectors take their own step and return to the unit sphere.
 func learn(net *lm, opt, vecOpt *adam, batch []example, lr float32, rng *rand.Rand, nNeg int) (nll, mse, rel float32) {
 	target := append([]float32(nil), net.p...)
 	for i := range net.g {
 		net.g[i] = 0
 	}
-	mse, rel = net.reconstruct(target)
+	mse, rel = net.reconstruct(target, parameterRows(len(net.p), net.d, rng))
 	opt.stepPlain(net.p, net.g, lr)
 	for i := range net.g {
 		net.g[i] = 0
@@ -57,6 +57,25 @@ func stripGutenberg(s string) string {
 		s = s[:i]
 	}
 	return s
+}
+
+// parameterRows is the order of width-d rows of a parameter vector.
+// A non-nil rng shuffles that order. Every row appears once.
+func parameterRows(n, d int, rng *rand.Rand) []int {
+	if d < 1 || n < 1 {
+		panic("parameter rows")
+	}
+	nTok := (n + d - 1) / d
+	order := make([]int, nTok)
+	for i := range order {
+		order[i] = i
+	}
+	if rng != nil {
+		rng.Shuffle(nTok, func(i, j int) {
+			order[i], order[j] = order[j], order[i]
+		})
+	}
+	return order
 }
 
 // nextBatch reads n non-overlapping windows of ctx tokens. Each window's
