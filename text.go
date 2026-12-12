@@ -6,7 +6,6 @@ package main
 
 import (
 	"hash/fnv"
-	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -18,7 +17,7 @@ import (
 type lexicon struct {
 	tok   []string
 	id    map[string]int
-	vec   []float64
+	vec   []float32
 	width int
 }
 
@@ -105,7 +104,7 @@ func buildVocab(pieces []string, size, width int) *lexicon {
 	for _, p := range ranked {
 		add(p.s)
 	}
-	lex.vec = make([]float64, len(lex.tok)*width)
+	lex.vec = make([]float32, len(lex.tok)*width)
 	for i, s := range lex.tok {
 		wordVector(s, lex.vec[i*width:(i+1)*width])
 	}
@@ -113,20 +112,20 @@ func buildVocab(pieces []string, size, width int) *lexicon {
 }
 
 // wordVector writes the initial unit vector for s. Training moves it.
-func wordVector(s string, dst []float64) {
+func wordVector(s string, dst []float32) {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(s))
 	rng := rand.New(rand.NewSource(int64(h.Sum64())))
-	var sum float64
+	var sum float32
 	for i := range dst {
-		v := rng.NormFloat64()
+		v := float32(rng.NormFloat64())
 		dst[i] = v
 		sum += v * v
 	}
 	if sum == 0 {
 		return
 	}
-	inv := 1 / math.Sqrt(sum)
+	inv := 1 / fsqrt(sum)
 	for i := range dst {
 		dst[i] *= inv
 	}

@@ -5,9 +5,8 @@
 package main
 
 import (
-	"math"
 	"math/rand"
-	"sort"
+	"slices"
 )
 
 // vecWidth is the width of each word vector in the Shakespeare model.
@@ -32,8 +31,8 @@ func shakespeareConfig(words int) lmConfig {
 // word vectors are trained with the language loss and kept on the unit sphere.
 type lm struct {
 	words, ctx, d, heads, dff int
-	p, g                      []float64
-	vecs, gVec                []float64
+	p, g                      []float32
+	vecs, gVec                []float32
 	layers                    []block
 
 	pos        int
@@ -49,7 +48,7 @@ type block struct {
 	w1, b1, w2, b2 int
 }
 
-func newLM(cfg lmConfig, vecs []float64, rng *rand.Rand) *lm {
+func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 	if cfg.words < 1 || cfg.ctx < 1 || cfg.d < 1 || cfg.heads < 1 || cfg.d%cfg.heads != 0 || cfg.dff < 1 || cfg.layers < 1 {
 		panic("lm config")
 	}
@@ -61,10 +60,10 @@ func newLM(cfg lmConfig, vecs []float64, rng *rand.Rand) *lm {
 	n := ctx*d + cfg.layers*per + 2*d + d*d
 	m := &lm{
 		words: cfg.words, ctx: ctx, d: d, heads: cfg.heads, dff: dff,
-		p:    make([]float64, n),
-		g:    make([]float64, n),
+		p:    make([]float32, n),
+		g:    make([]float32, n),
 		vecs: vecs,
-		gVec: make([]float64, len(vecs)),
+		gVec: make([]float32, len(vecs)),
 	}
 	o := 0
 	take := func(size int) int {
@@ -112,14 +111,14 @@ func newLM(cfg lmConfig, vecs []float64, rng *rand.Rand) *lm {
 	return m
 }
 
-func initLM(rng *rand.Rand, w []float64, std float64) {
+func initLM(rng *rand.Rand, w []float32, std float32) {
 	for i := range w {
-		w[i] = rng.NormFloat64() * std
+		w[i] = float32(rng.NormFloat64()) * std
 	}
 }
 
-func (m *lm) w(off, n int) []float64  { return m.p[off : off+n] }
-func (m *lm) dw(off, n int) []float64 { return m.g[off : off+n] }
+func (m *lm) w(off, n int) []float32  { return m.p[off : off+n] }
+func (m *lm) dw(off, n int) []float32 { return m.g[off : off+n] }
 
 type example struct {
 	in, tgt []int
@@ -129,14 +128,14 @@ type blockTape struct {
 	ln1, ln2 lnTape
 	mha      mhaTape
 	ffn      ffnTape
-	r1       []float64
+	r1       []float32
 }
 
 type lmTape struct {
 	ids    []int
 	blocks []blockTape
 	lnf    lnTape
-	pred   []float64
+	pred   []float32
 }
 
 // forward runs one window. len(ids) is at most the context length.
@@ -165,18 +164,17 @@ func (m *lm) forward(ids []int) lmTape {
 	return lmTape{ids: append([]int(nil), ids...), blocks: blocks, lnf: nf, pred: pred}
 }
 
-func (m *lm) embed(ids []int) []float64 {
+func (m *lm) embed(ids []int) []float32 {
 	t, d := len(ids), m.d
-	x := make([]float64, t*d)
+	x := make([]float32, t*d)
 	pos := m.w(m.pos, m.ctx*d)
 	for i, id := range ids {
 		if id < 0 || id >= m.words {
 			panic("token id")
 		}
-		base := id * d
-		for j := 0; j < d; j++ {
-			x[i*d+j] = m.vecs[base+j] + pos[i*d+j]
-		}
+		row := x[i*d : (i+1)*d]
+		copy(row, m.vecs[id*d:(id+1)*d])
+		axpy(1, pos[i*d:(i+1)*d], row)
 	}
 	return x
 }
@@ -186,21 +184,21 @@ func (m *lm) embed(ids []int) []float64 {
 // words. nNeg <= 0 scores the whole lexicon. inv is 1 over the batch tokens.
 // The returned value is the sum of token losses. Word-vector gradients
 // accumulate into m.gVec, which this function does not clear.
-func (m *lm) backward(tp lmTape, tgt []int, inv float64, rng *rand.Rand, nNeg int) float64 {
+func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg int) float32 {
 	t, d := len(tp.ids), m.d
 	if len(tgt) != t {
 		panic("target length")
 	}
-	scale := math.Sqrt(float64(d))
-	dPred := make([]float64, t*d)
-	var nll float64
+	scale := fsqrt(float32(d))
+	dPred := make([]float32, t*d)
+	var nll float32
 	for i := 0; i < t; i++ {
 		pred := tp.pred[i*d : (i+1)*d]
 		classes := m.classes(tgt[i], rng, nNeg)
 		nll += m.scoreGrad(pred, dPred[i*d:(i+1)*d], tgt[i], classes, scale, inv)
 	}
 
-	dNf := make([]float64, t*d)
+	dNf := make([]float32, t*d)
 	mulBackward(tp.lnf.y, m.w(m.out, d*d), dPred, t, d, d, dNf, m.dw(m.out, d*d))
 	dH := lnBackward(tp.lnf, m.w(m.lnfw, d), m.dw(m.lnfw, d), m.dw(m.lnfb, d), dNf)
 	for li := len(m.layers) - 1; li >= 0; li-- {
@@ -210,12 +208,9 @@ func (m *lm) backward(tp lmTape, tgt []int, inv float64, rng *rand.Rand, nNeg in
 	gPos := m.dw(m.pos, m.ctx*d)
 	for i := 0; i < t; i++ {
 		id := tp.ids[i]
-		base := id * d
-		for j := 0; j < d; j++ {
-			g := dH[i*d+j]
-			gPos[i*d+j] += g
-			m.gVec[base+j] += g
-		}
+		row := dH[i*d : (i+1)*d]
+		axpy(1, row, gPos[i*d:(i+1)*d])
+		axpy(1, row, m.gVec[id*d:(id+1)*d])
 	}
 	return nll
 }
@@ -255,21 +250,17 @@ func (m *lm) classes(tgt int, rng *rand.Rand, nNeg int) []int {
 }
 
 // scoreGrad writes the gradient of one token's log loss. classes contains tgt.
-func (m *lm) scoreGrad(pred, dPred []float64, tgt int, classes []int, scale, inv float64) float64 {
+func (m *lm) scoreGrad(pred, dPred []float32, tgt int, classes []int, scale, inv float32) float32 {
 	d := m.d
-	scores := make([]float64, len(classes))
-	max := math.Inf(-1)
+	scores := make([]float32, len(classes))
+	max := finf()
 	tIndex := -1
 	for k, id := range classes {
 		if id == tgt {
 			tIndex = k
 		}
 		base := id * d
-		var s float64
-		for j := 0; j < d; j++ {
-			s += pred[j] * m.vecs[base+j]
-		}
-		s *= scale
+		s := dot32(pred, m.vecs[base:base+d]) * scale
 		scores[k] = s
 		if s > max {
 			max = s
@@ -279,9 +270,9 @@ func (m *lm) scoreGrad(pred, dPred []float64, tgt int, classes []int, scale, inv
 		panic("target not scored")
 	}
 	tgtScore := scores[tIndex]
-	var sum float64
+	var sum float32
 	for k, s := range scores {
-		e := math.Exp(s - max)
+		e := fexp(s - max)
 		scores[k] = e
 		sum += e
 	}
@@ -293,12 +284,10 @@ func (m *lm) scoreGrad(pred, dPred []float64, tgt int, classes []int, scale, inv
 		}
 		ds *= inv * scale
 		base := id * d
-		for j := 0; j < d; j++ {
-			dPred[j] += ds * m.vecs[base+j]
-			m.gVec[base+j] += ds * pred[j]
-		}
+		axpy(ds, m.vecs[base:base+d], dPred)
+		axpy(ds, pred, m.gVec[base:base+d])
 	}
-	return max + math.Log(sum) - tgtScore
+	return max + flog(sum) - tgtScore
 }
 
 // normalizeVecs puts every word vector back on the unit sphere.
@@ -306,28 +295,22 @@ func (m *lm) normalizeVecs() {
 	d := m.d
 	for i := 0; i < m.words; i++ {
 		row := m.vecs[i*d : (i+1)*d]
-		var sum float64
-		for _, v := range row {
-			sum += v * v
-		}
+		sum := sumsq(row)
 		if sum == 0 {
 			continue
 		}
-		inv := 1 / math.Sqrt(sum)
-		for j := range row {
-			row[j] *= inv
-		}
+		scale(1/fsqrt(sum), row)
 	}
 }
 
-func (m *lm) backwardBlock(layer block, tp blockTape, dH []float64) []float64 {
+func (m *lm) backwardBlock(layer block, tp blockTape, dH []float32) []float32 {
 	d := m.d
 	dN2 := ffnBackward(tp.ffn,
 		m.w(layer.w1, d*m.dff), m.w(layer.w2, m.dff*d),
 		m.dw(layer.w1, d*m.dff), m.dw(layer.w2, m.dff*d),
 		m.dw(layer.b1, m.dff), m.dw(layer.b2, d), dH)
 	dR1Skip := lnBackward(tp.ln2, m.w(layer.ln2w, d), m.dw(layer.ln2w, d), m.dw(layer.ln2b, d), dN2)
-	dR1 := make([]float64, len(dH))
+	dR1 := make([]float32, len(dH))
 	for i := range dR1 {
 		dR1[i] = dH[i] + dR1Skip[i]
 	}
@@ -344,7 +327,7 @@ func (m *lm) backwardBlock(layer block, tp blockTape, dH []float64) []float64 {
 
 // nll is the mean next-word loss. nNeg <= 0 scores every word vector.
 // Transformer gradients accumulate into m.g. Word-vector gradients replace m.gVec.
-func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float64 {
+func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float32 {
 	for i := range m.gVec {
 		m.gVec[i] = 0
 	}
@@ -355,19 +338,19 @@ func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float64 {
 	if n == 0 {
 		return 0
 	}
-	inv := 1 / float64(n)
-	var sum float64
+	inv := 1 / float32(n)
+	var sum float32
 	for _, ex := range batch {
 		tp := m.forward(ex.in)
 		sum += m.backward(tp, ex.tgt, inv, rng, nNeg)
 	}
-	return sum / float64(n)
+	return sum / float32(n)
 }
 
 // sample continues prompt by n tokens. Each step predicts a vector and
 // picks a word near it. temp scales the similarities. topK keeps only the
 // nearest words; zero or a topK at least as wide as the lexicon keeps every word.
-func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float64, topK int) []int {
+func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float32, topK int) []int {
 	if temp <= 0 {
 		temp = 1
 	}
@@ -375,7 +358,7 @@ func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float64, topK int)
 	if len(ids) == 0 {
 		ids = []int{0}
 	}
-	scores := make([]float64, m.words)
+	scores := make([]float32, m.words)
 	for range n {
 		window := ids
 		if len(window) > m.ctx {
@@ -383,52 +366,48 @@ func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float64, topK int)
 		}
 		tp := m.forward(window)
 		pred := tp.pred[(len(window)-1)*m.d : len(window)*m.d]
-		scale := math.Sqrt(float64(m.d))
+		scale := fsqrt(float32(m.d))
 		for i := 0; i < m.words; i++ {
 			base := i * m.d
-			var s float64
-			for j := 0; j < m.d; j++ {
-				s += pred[j] * m.vecs[base+j]
-			}
-			scores[i] = s * scale
+			scores[i] = dot32(pred, m.vecs[base:base+m.d]) * scale
 		}
 		ids = append(ids, sampleRow(rng, scores, temp, topK))
 	}
 	return ids
 }
 
-func sampleRow(rng *rand.Rand, logits []float64, temp float64, topK int) int {
-	row := make([]float64, len(logits))
+func sampleRow(rng *rand.Rand, logits []float32, temp float32, topK int) int {
+	row := make([]float32, len(logits))
 	for i, v := range logits {
 		row[i] = v / temp
 	}
 	if topK > 0 && topK < len(row) {
-		order := append([]float64(nil), row...)
-		sort.Float64s(order)
+		order := append([]float32(nil), row...)
+		slices.Sort(order)
 		thresh := order[len(order)-topK]
 		for i, v := range row {
 			if v < thresh {
-				row[i] = math.Inf(-1)
+				row[i] = finf()
 			}
 		}
 	}
-	max := math.Inf(-1)
+	max := finf()
 	for _, v := range row {
 		if v > max {
 			max = v
 		}
 	}
-	var sum float64
-	probs := make([]float64, len(row))
+	var sum float32
+	probs := make([]float32, len(row))
 	for i, v := range row {
-		if math.IsInf(v, -1) {
+		if fisNegInf(v) {
 			continue
 		}
-		probs[i] = math.Exp(v - max)
+		probs[i] = fexp(v - max)
 		sum += probs[i]
 	}
-	r := rng.Float64() * sum
-	var acc float64
+	r := float32(rng.Float64()) * sum
+	var acc float32
 	for i, p := range probs {
 		acc += p
 		if r <= acc {
@@ -438,57 +417,45 @@ func sampleRow(rng *rand.Rand, logits []float64, temp float64, topK int) int {
 	return len(row) - 1
 }
 
-func addVec(a, b []float64) []float64 {
-	out := make([]float64, len(a))
-	for i := range a {
-		out[i] = a[i] + b[i]
-	}
-	return out
-}
-
-func addBias(y, b []float64, t, d int) {
+func addBias(y, b []float32, t, d int) {
 	for i := 0; i < t; i++ {
-		for j := 0; j < d; j++ {
-			y[i*d+j] += b[j]
-		}
+		axpy(1, b, y[i*d:(i+1)*d])
 	}
 }
 
-func accBias(g, dy []float64, t, d int) {
+func accBias(g, dy []float32, t, d int) {
 	for i := 0; i < t; i++ {
-		for j := 0; j < d; j++ {
-			g[j] += dy[i*d+j]
-		}
+		axpy(1, dy[i*d:(i+1)*d], g)
 	}
 }
 
 const lnEps = 1e-5
 
 type lnTape struct {
-	y, xhat    []float64
-	mean, rstd []float64
+	y, xhat    []float32
+	mean, rstd []float32
 	t, d       int
 }
 
-func lnForward(x, w, b []float64, t, d int) lnTape {
-	xhat := make([]float64, t*d)
-	mean := make([]float64, t)
-	rstd := make([]float64, t)
-	y := make([]float64, t*d)
-	invD := 1 / float64(d)
+func lnForward(x, w, b []float32, t, d int) lnTape {
+	xhat := make([]float32, t*d)
+	mean := make([]float32, t)
+	rstd := make([]float32, t)
+	y := make([]float32, t*d)
+	invD := 1 / float32(d)
 	for i := 0; i < t; i++ {
-		var sum float64
+		var sum float32
 		for j := 0; j < d; j++ {
 			sum += x[i*d+j]
 		}
 		mu := sum * invD
-		var varr float64
+		var varr float32
 		for j := 0; j < d; j++ {
 			dl := x[i*d+j] - mu
 			varr += dl * dl
 		}
 		varr *= invD
-		rs := 1 / math.Sqrt(varr+lnEps)
+		rs := 1 / fsqrt(varr+lnEps)
 		mean[i] = mu
 		rstd[i] = rs
 		for j := 0; j < d; j++ {
@@ -500,13 +467,13 @@ func lnForward(x, w, b []float64, t, d int) lnTape {
 	return lnTape{y: y, xhat: xhat, mean: mean, rstd: rstd, t: t, d: d}
 }
 
-func lnBackward(tp lnTape, w, gw, gb, dy []float64) []float64 {
+func lnBackward(tp lnTape, w, gw, gb, dy []float32) []float32 {
 	t, d := tp.t, tp.d
-	dx := make([]float64, t*d)
-	invD := 1 / float64(d)
+	dx := make([]float32, t*d)
+	invD := 1 / float32(d)
 	for i := 0; i < t; i++ {
 		rs := tp.rstd[i]
-		var sumDy, sumDyXhat float64
+		var sumDy, sumDyXhat float32
 		for j := 0; j < d; j++ {
 			dxh := dy[i*d+j] * w[j]
 			dx[i*d+j] = dxh
@@ -525,12 +492,12 @@ func lnBackward(tp lnTape, w, gw, gb, dy []float64) []float64 {
 }
 
 type mhaTape struct {
-	x, q, k, v  []float64
-	attn, ctx   []float64
+	x, q, k, v  []float32
+	attn, ctx   []float32
 	t, d, h, dh int
 }
 
-func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float64, t, d, h int) ([]float64, mhaTape) {
+func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float32, t, d, h int) ([]float32, mhaTape) {
 	dh := d / h
 	q := mul(x, wq, t, d, d)
 	k := mul(x, wk, t, d, d)
@@ -538,28 +505,26 @@ func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float64, t, d, h int) ([]flo
 	addBias(q, bq, t, d)
 	addBias(k, bk, t, d)
 	addBias(v, bv, t, d)
-	scale := 1 / math.Sqrt(float64(dh))
-	attn := make([]float64, h*t*t)
-	ctx := make([]float64, t*d)
-	scores := make([]float64, t)
+	scale := 1 / fsqrt(float32(dh))
+	attn := make([]float32, h*t*t)
+	ctx := make([]float32, t*d)
+	scores := make([]float32, t)
 	for head := 0; head < h; head++ {
 		for i := 0; i < t; i++ {
-			max := math.Inf(-1)
+			max := finf()
 			for j := 0; j <= i; j++ {
-				var dot float64
-				for c := 0; c < dh; c++ {
-					dot += q[i*d+head*dh+c] * k[j*d+head*dh+c]
-				}
-				s := dot * scale
+				qs := q[i*d+head*dh : i*d+head*dh+dh]
+				ks := k[j*d+head*dh : j*d+head*dh+dh]
+				s := dot32(qs, ks) * scale
 				scores[j] = s
 				if s > max {
 					max = s
 				}
 			}
-			var sum float64
+			var sum float32
 			base := (head*t + i) * t
 			for j := 0; j <= i; j++ {
-				e := math.Exp(scores[j] - max)
+				e := fexp(scores[j] - max)
 				attn[base+j] = e
 				sum += e
 			}
@@ -567,12 +532,9 @@ func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float64, t, d, h int) ([]flo
 			for j := 0; j <= i; j++ {
 				attn[base+j] *= inv
 			}
-			for c := 0; c < dh; c++ {
-				var s float64
-				for j := 0; j <= i; j++ {
-					s += attn[base+j] * v[j*d+head*dh+c]
-				}
-				ctx[i*d+head*dh+c] = s
+			row := ctx[i*d+head*dh : i*d+head*dh+dh]
+			for j := 0; j <= i; j++ {
+				axpy(attn[base+j], v[j*d+head*dh:j*d+head*dh+dh], row)
 			}
 		}
 	}
@@ -581,53 +543,45 @@ func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float64, t, d, h int) ([]flo
 	return y, mhaTape{x: x, q: q, k: k, v: v, attn: attn, ctx: ctx, t: t, d: d, h: h, dh: dh}
 }
 
-func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo, dy []float64) []float64 {
+func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo, dy []float32) []float32 {
 	t, d, h, dh := tp.t, tp.d, tp.h, tp.dh
-	dCtx := make([]float64, t*d)
+	dCtx := make([]float32, t*d)
 	mulBackward(tp.ctx, wo, dy, t, d, d, dCtx, gwo)
 	accBias(gbo, dy, t, d)
 
-	dAttn := make([]float64, h*t*t)
-	dV := make([]float64, t*d)
+	dAttn := make([]float32, h*t*t)
+	dV := make([]float32, t*d)
 	for head := 0; head < h; head++ {
 		for i := 0; i < t; i++ {
 			base := (head*t + i) * t
+			drow := dCtx[i*d+head*dh : i*d+head*dh+dh]
 			for j := 0; j <= i; j++ {
-				var s float64
-				for c := 0; c < dh; c++ {
-					s += dCtx[i*d+head*dh+c] * tp.v[j*d+head*dh+c]
-				}
-				dAttn[base+j] = s
-			}
-			for j := 0; j <= i; j++ {
-				for c := 0; c < dh; c++ {
-					dV[j*d+head*dh+c] += tp.attn[base+j] * dCtx[i*d+head*dh+c]
-				}
+				vrow := tp.v[j*d+head*dh : j*d+head*dh+dh]
+				dAttn[base+j] = dot32(drow, vrow)
+				axpy(tp.attn[base+j], drow, dV[j*d+head*dh:j*d+head*dh+dh])
 			}
 		}
 	}
 
-	scale := 1 / math.Sqrt(float64(dh))
-	dQ := make([]float64, t*d)
-	dK := make([]float64, t*d)
+	scale := 1 / fsqrt(float32(dh))
+	dQ := make([]float32, t*d)
+	dK := make([]float32, t*d)
 	for head := 0; head < h; head++ {
 		for i := 0; i < t; i++ {
 			base := (head*t + i) * t
-			var dot float64
-			for j := 0; j <= i; j++ {
-				dot += tp.attn[base+j] * dAttn[base+j]
-			}
+			dot := dot32(tp.attn[base:base+i+1], dAttn[base:base+i+1])
+			qrow := tp.q[i*d+head*dh : i*d+head*dh+dh]
+			dq := dQ[i*d+head*dh : i*d+head*dh+dh]
 			for j := 0; j <= i; j++ {
 				dS := tp.attn[base+j] * (dAttn[base+j] - dot) * scale
-				for c := 0; c < dh; c++ {
-					dQ[i*d+head*dh+c] += dS * tp.k[j*d+head*dh+c]
-					dK[j*d+head*dh+c] += dS * tp.q[i*d+head*dh+c]
-				}
+				krow := tp.k[j*d+head*dh : j*d+head*dh+dh]
+				axpy(dS, krow, dq)
+				axpy(dS, qrow, dK[j*d+head*dh:j*d+head*dh+dh])
 			}
 		}
 	}
 
-	dx := make([]float64, t*d)
+	dx := make([]float32, t*d)
 	mulBackward(tp.x, wq, dQ, t, d, d, dx, gq)
 	mulBackward(tp.x, wk, dK, t, d, d, dx, gk)
 	mulBackward(tp.x, wv, dV, t, d, d, dx, gv)
@@ -638,14 +592,14 @@ func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo
 }
 
 type ffnTape struct {
-	x, z, h   []float64
+	x, z, h   []float32
 	t, d, dff int
 }
 
-func ffnForward(x, w1, w2, b1, b2 []float64, t, d, dff int) ([]float64, ffnTape) {
+func ffnForward(x, w1, w2, b1, b2 []float32, t, d, dff int) ([]float32, ffnTape) {
 	z := mul(x, w1, t, d, dff)
 	addBias(z, b1, t, dff)
-	h := make([]float64, len(z))
+	h := make([]float32, len(z))
 	for i, v := range z {
 		h[i] = gelu(v)
 	}
@@ -654,15 +608,15 @@ func ffnForward(x, w1, w2, b1, b2 []float64, t, d, dff int) ([]float64, ffnTape)
 	return y, ffnTape{x: x, z: z, h: h, t: t, d: d, dff: dff}
 }
 
-func ffnBackward(tp ffnTape, w1, w2, gw1, gw2, gb1, gb2, dy []float64) []float64 {
-	dh := make([]float64, tp.t*tp.dff)
+func ffnBackward(tp ffnTape, w1, w2, gw1, gw2, gb1, gb2, dy []float32) []float32 {
+	dh := make([]float32, tp.t*tp.dff)
 	mulBackward(tp.h, w2, dy, tp.t, tp.dff, tp.d, dh, gw2)
 	accBias(gb2, dy, tp.t, tp.d)
-	dz := make([]float64, len(dh))
+	dz := make([]float32, len(dh))
 	for i, v := range dh {
 		dz[i] = v * geluPrime(tp.z[i])
 	}
-	dx := make([]float64, tp.t*tp.d)
+	dx := make([]float32, tp.t*tp.d)
 	mulBackward(tp.x, w1, dz, tp.t, tp.d, tp.dff, dx, gw1)
 	accBias(gb1, dz, tp.t, tp.dff)
 	return dx

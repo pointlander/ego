@@ -5,7 +5,6 @@
 package main
 
 import (
-	"math"
 	"math/rand"
 	"os"
 	"strings"
@@ -16,7 +15,7 @@ import (
 // reconstructs the transformer weights and applies the word-vector loss.
 // Splitting the steps keeps the self-reconstruction gradient intact when it
 // is clipped. Word vectors take their own step and are returned to the unit sphere.
-func learn(ae *model, aeOpt *adam, net *lm, lmOpt, vecOpt *adam, batch []example, wScale, aeLR, lmLR float64, rng *rand.Rand, nNeg int) (nll, selfMSE, weightMSE, weightRel float64) {
+func learn(ae *model, aeOpt *adam, net *lm, lmOpt, vecOpt *adam, batch []example, wScale, aeLR, lmLR float32, rng *rand.Rand, nNeg int) (nll, selfMSE, weightMSE, weightRel float32) {
 	selfMSE = ae.backward(ae.forward())
 	aeOpt.step(ae, aeLR)
 	for i := range ae.g {
@@ -37,9 +36,9 @@ func learn(ae *model, aeOpt *adam, net *lm, lmOpt, vecOpt *adam, batch []example
 // weightScale balances the autoencoder's two reconstruction gradients.
 // The language model has many more parameters than the autoencoder, so an
 // unscaled reconstruction would swamp the self-reconstruction term.
-func weightScale(ae *model, net *lm) float64 {
+func weightScale(ae *model, net *lm) float32 {
 	_ = ae.backward(ae.forward())
-	selfNorm := math.Sqrt(dot(ae.g, ae.g))
+	selfNorm := fsqrt(dot(ae.g, ae.g))
 	for i := range ae.g {
 		ae.g[i] = 0
 	}
@@ -47,7 +46,7 @@ func weightScale(ae *model, net *lm) float64 {
 		net.g[i] = 0
 	}
 	_, _ = ae.encodeAll(net.p, net.g, 1)
-	lmNorm := math.Sqrt(dot(ae.g, ae.g))
+	lmNorm := fsqrt(dot(ae.g, ae.g))
 	for i := range ae.g {
 		ae.g[i] = 0
 	}
@@ -60,12 +59,8 @@ func weightScale(ae *model, net *lm) float64 {
 	return selfNorm / lmNorm
 }
 
-func dot(a, b []float64) float64 {
-	var s float64
-	for i := range a {
-		s += a[i] * b[i]
-	}
-	return s
+func dot(a, b []float32) float32 {
+	return dot32(a, b)
 }
 
 func loadCorpus(path string) ([]byte, error) {

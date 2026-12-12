@@ -55,7 +55,7 @@ func main() {
 
 	for step := 1; step <= warmup; step++ {
 		selfMSE := ae.backward(ae.forward())
-		if math.IsNaN(selfMSE) {
+		if math.IsNaN(float64(selfMSE)) {
 			fmt.Printf("warmup %d diverged\n", step)
 			os.Exit(1)
 		}
@@ -80,7 +80,7 @@ func main() {
 	for step := 1; step <= steps; step++ {
 		examples := nextBatch(ids, &pos, net.ctx, batch)
 		loss, selfMSE, weightMSE, weightRel := learn(ae, aeOpt, net, lmOpt, vecOpt, examples, wScale, aeLR, lmLR, rng, nNeg)
-		if math.IsNaN(loss) || math.IsNaN(selfMSE) || math.IsNaN(weightMSE) {
+		if math.IsNaN(float64(loss)) || math.IsNaN(float64(selfMSE)) || math.IsNaN(float64(weightMSE)) {
 			fmt.Printf("step %d diverged\n", step)
 			os.Exit(1)
 		}
