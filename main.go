@@ -5,6 +5,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -18,10 +19,26 @@ const (
 	warmup     = 1200
 	sampleTemp = 0.8
 	sampleTopK = 40
+	sampleLen  = 40
 	nNeg       = 64
 )
 
 func main() {
+	inferMode := flag.Bool("infer", false, "continue a prompt from the saved weights")
+	prompt := flag.String("prompt", "", "text to continue")
+	flag.Parse()
+	if *prompt != "" && !*inferMode {
+		fmt.Fprintf(os.Stderr, "ego: -prompt requires -infer\n")
+		os.Exit(1)
+	}
+	if *inferMode {
+		if err := infer(weightsPath, *prompt); err != nil {
+			fmt.Fprintf(os.Stderr, "ego: %s\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	raw, err := loadCorpus("pg100.txt")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ego: %s\n", err)
@@ -69,7 +86,7 @@ func main() {
 	fmt.Printf("steps %d epochs %d\n", steps, epochs)
 
 	pos := 0
-	prompt := lex.encode(tokenize("To be, or not to be, that is the"))
+	demo := lex.encode(tokenize("To be, or not to be, that is the"))
 	for step := 1; step <= steps; step++ {
 		examples := nextBatch(ids, &pos, net.ctx, batch)
 		loss, mse, rel := learn(net, opt, vecOpt, examples, lr, rng, nNeg)
@@ -85,8 +102,26 @@ func main() {
 			every = 1
 		}
 		if step%every == 0 || step == steps {
-			got := net.sample(rng, prompt, 40, sampleTemp, sampleTopK)
+			got := net.sample(rng, demo, sampleLen, sampleTemp, sampleTopK)
 			fmt.Printf("%s\n", lex.text(got))
 		}
 	}
+	if err := saveWeights(weightsPath, net, lex); err != nil {
+		fmt.Fprintf(os.Stderr, "ego: %s\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("weights %s\n", weightsPath)
+}
+
+func infer(path, prompt string) error {
+	net, lex, err := loadWeights(path)
+	if err != nil {
+		return err
+	}
+	text, err := continuePrompt(net, lex, prompt, sampleLen, rand.New(rand.NewSource(1)))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s\n", text)
+	return nil
 }

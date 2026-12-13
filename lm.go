@@ -61,8 +61,7 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 		panic("word vectors")
 	}
 	d, ctx, dff := cfg.d, cfg.ctx, cfg.dff
-	per := 2*d + 4*d*d + 4*d + 2*d + d*dff + dff + dff*d + d
-	n := ctx*d + cfg.layers*per + 2*d + d*d
+	n := lmParams(cfg)
 	m := &lm{
 		words: cfg.words, ctx: ctx, d: d, heads: cfg.heads, dff: dff,
 		p:    make([]float32, n),
@@ -114,6 +113,12 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 		m.p[m.lnfw+j] = 1
 	}
 	return m
+}
+
+func lmParams(cfg lmConfig) int {
+	d, ctx, dff := cfg.d, cfg.ctx, cfg.dff
+	per := 2*d + 4*d*d + 4*d + 2*d + d*dff + dff + dff*d + d
+	return ctx*d + cfg.layers*per + 2*d + d*d
 }
 
 func initLM(rng *rand.Rand, w []float32, std float32) {

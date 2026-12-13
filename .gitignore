@@ -1,6 +1,9 @@
 # go build writes this binary next to the sources
 /ego
 
+# weights written at the end of training
+/ego.weights
+
 # go test -c
 *.test
 
