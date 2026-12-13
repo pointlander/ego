@@ -199,8 +199,45 @@ func TestTopK(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	logits := []float32{0, 0, 0, 5, 0}
 	for range 20 {
-		if sampleRow(rng, logits, 0.8, 1) != 3 {
+		id, logp := sampleRow(rng, logits, 0.8, 1)
+		if id != 3 {
 			t.Fatal("top-1 did not keep the largest logit")
+		}
+		if logp != 0 {
+			t.Fatalf("top-1 logp %.8g", logp)
+		}
+	}
+	flat := []float32{1, 1, 1, 1}
+	_, logp := sampleRow(rng, flat, 1, 0)
+	want := flog(0.25)
+	if math.Abs(float64(logp-want)) > 1e-5 {
+		t.Fatalf("uniform logp %.8g want %.8g", logp, want)
+	}
+}
+
+func TestSampleBestKeepsHighest(t *testing.T) {
+	cfg := lmConfig{words: 4, ctx: 4, d: 4, heads: 2, dff: 8, layers: 1}
+	net := newLM(cfg, unitVecs(4, 4, 1), rand.New(rand.NewSource(1)))
+	prompt := []int{0, 1}
+	const n = 3
+	const rolls = 5
+	rng := rand.New(rand.NewSource(2))
+	var best []int
+	bestLog := finf()
+	for range rolls {
+		ids, logp := net.sampleScored(rng, prompt, n, 0.8, 4)
+		if best == nil || logp > bestLog {
+			best = append([]int(nil), ids...)
+			bestLog = logp
+		}
+	}
+	got := net.sampleBest(rand.New(rand.NewSource(2)), prompt, n, rolls, 0.8, 4)
+	if len(got) != len(best) {
+		t.Fatalf("len %d", len(got))
+	}
+	for i := range best {
+		if got[i] != best[i] {
+			t.Fatalf("token %d got %d want %d", i, got[i], best[i])
 		}
 	}
 }

@@ -167,7 +167,8 @@ func readWeights(r io.Reader) (*lm, *lexicon, error) {
 	return net, lex, nil
 }
 
-// continuePrompt samples n tokens after prompt and returns the prompt plus those tokens.
+// continuePrompt draws several continuations and returns the prompt plus the
+// continuation with the highest probability.
 func continuePrompt(net *lm, lex *lexicon, prompt string, n int, rng *rand.Rand) (string, error) {
 	pieces := tokenize(prompt)
 	ids := make([]int, len(pieces))
@@ -178,7 +179,7 @@ func continuePrompt(net *lm, lex *lexicon, prompt string, n int, rng *rand.Rand)
 		}
 		ids[i] = id
 	}
-	return lex.text(net.sample(rng, ids, n, sampleTemp, sampleTopK)), nil
+	return lex.text(net.sampleBest(rng, ids, n, sampleRollouts, sampleTemp, sampleTopK)), nil
 }
 
 func weightsErr(err error) error {

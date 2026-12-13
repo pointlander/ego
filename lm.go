@@ -510,6 +510,13 @@ func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float32 {
 // picks a word near it. temp scales the similarities. topK keeps only the
 // nearest words; zero or a topK at least as wide as the lexicon keeps every word.
 func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float32, topK int) []int {
+	ids, _ := m.sampleScored(rng, prompt, n, temp, topK)
+	return ids
+}
+
+// sampleScored is sample plus the log probability of the tokens it adds.
+// The prompt tokens are not part of the score.
+func (m *lm) sampleScored(rng *rand.Rand, prompt []int, n int, temp float32, topK int) ([]int, float32) {
 	if temp <= 0 {
 		temp = 1
 	}
@@ -518,6 +525,7 @@ func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float32, topK int)
 		ids = []int{0}
 	}
 	scores := make([]float32, m.words)
+	var logp float32
 	for range n {
 		window := ids
 		if len(window) > m.ctx {
@@ -530,12 +538,32 @@ func (m *lm) sample(rng *rand.Rand, prompt []int, n int, temp float32, topK int)
 			base := i * m.d
 			scores[i] = dot32(pred, m.vecs[base:base+m.d]) * scale
 		}
-		ids = append(ids, sampleRow(rng, scores, temp, topK))
+		id, lp := sampleRow(rng, scores, temp, topK)
+		ids = append(ids, id)
+		logp += lp
 	}
-	return ids
+	return ids, logp
 }
 
-func sampleRow(rng *rand.Rand, logits []float32, temp float32, topK int) int {
+// sampleBest draws rollouts and keeps the continuation with the highest
+// probability. The score is the sum of the log probabilities of the new tokens.
+func (m *lm) sampleBest(rng *rand.Rand, prompt []int, n, rollouts int, temp float32, topK int) []int {
+	if rollouts < 1 {
+		rollouts = 1
+	}
+	var best []int
+	bestLog := finf()
+	for range rollouts {
+		ids, logp := m.sampleScored(rng, prompt, n, temp, topK)
+		if best == nil || logp > bestLog {
+			best = ids
+			bestLog = logp
+		}
+	}
+	return best
+}
+
+func sampleRow(rng *rand.Rand, logits []float32, temp float32, topK int) (int, float32) {
 	row := make([]float32, len(logits))
 	for i, v := range logits {
 		row[i] = v / temp
@@ -565,15 +593,21 @@ func sampleRow(rng *rand.Rand, logits []float32, temp float32, topK int) int {
 		probs[i] = fexp(v - max)
 		sum += probs[i]
 	}
+	logp := func(i int) float32 {
+		if sum == 0 || probs[i] == 0 {
+			return finf()
+		}
+		return flog(probs[i]) - flog(sum)
+	}
 	r := float32(rng.Float64()) * sum
 	var acc float32
 	for i, p := range probs {
 		acc += p
 		if r <= acc {
-			return i
+			return i, logp(i)
 		}
 	}
-	return len(row) - 1
+	return len(row) - 1, logp(len(row) - 1)
 }
 
 func addBias(y, b []float32, t, d int) {

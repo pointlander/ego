@@ -13,14 +13,15 @@ import (
 )
 
 const (
-	epochs     = 3
-	batch      = 16
-	lr         = 1e-3
-	warmup     = 1200
-	sampleTemp = 0.8
-	sampleTopK = 40
-	sampleLen  = 40
-	nNeg       = 64
+	epochs         = 3
+	batch          = 16
+	lr             = 1e-3
+	warmup         = 1200
+	sampleTemp     = 0.8
+	sampleTopK     = 40
+	sampleLen      = 40
+	sampleRollouts = 32
+	nNeg           = 64
 )
 
 func main() {

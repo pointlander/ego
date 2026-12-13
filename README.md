@@ -22,11 +22,11 @@ GOEXPERIMENT=simd go run . -infer -prompt "To be, or not to be"
 
 `go run` reads `pg100.txt` from the current directory. When the Project Gutenberg start and end markers are present, the header and footer are removed. At the end of training the program writes `ego.weights`, which holds the parameters, the trained word vectors, and the vocabulary.
 
-`-infer` loads that file and continues `-prompt` for 40 tokens at temperature 0.8 with the top 40 words kept. The prompt is split with the same rules as training. A word that is not in the saved vocabulary is an error.
+`-infer` loads that file and continues `-prompt`. It draws 32 continuations of 40 tokens at temperature 0.8 with the top 40 words kept, and prints the continuation with the highest probability. The prompt is split with the same rules as training. A word that is not in the saved vocabulary is an error.
 
 Tokens keep letters, digits, apostrophes, and hyphens together. Any other punctuation mark is its own token, and so is a newline. Other whitespace is dropped.
 
-Training starts with 1200 reconstruction steps, then runs 3 epochs at batch 16 and learning rate `1e-3`. Each joint step reconstructs the weights and then applies the language loss, which draws 64 negative word vectors. Every third of the way, and at the end, the program prints 40 tokens sampled from “To be, or not to be, that is the” at temperature 0.8 with the top 40 words kept. The same sampler is used by `-infer`.
+Training starts with 1200 reconstruction steps, then runs 3 epochs at batch 16 and learning rate `1e-3`. Each joint step reconstructs the weights and then applies the language loss, which draws 64 negative word vectors. Every third of the way, and at the end, the program prints 40 tokens sampled from “To be, or not to be, that is the” at temperature 0.8 with the top 40 words kept. `-infer` uses that sampler for each rollout.
 
 ## License
 
