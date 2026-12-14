@@ -5,9 +5,19 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"strings"
+)
+
+const (
+	corpusPath = "pg100.txt"
+	booksPath  = "txt-files.tar.zip"
+	extraBooks = 10
 )
 
 // learn runs one joint update and returns the losses from before each part.
@@ -38,6 +48,101 @@ func loadCorpus(path string) ([]byte, error) {
 		return nil, err
 	}
 	return []byte(stripGutenberg(string(b))), nil
+}
+
+// loadTrainingText is pg100.txt followed by the first books in
+// txt-files.tar.zip. A newline separates the texts.
+func loadTrainingText() ([]byte, error) {
+	body, err := loadCorpus(corpusPath)
+	if err != nil {
+		return nil, err
+	}
+	extra, err := readGutenberg(booksPath, extraBooks)
+	if err != nil {
+		return nil, err
+	}
+	if extra == "" {
+		return body, nil
+	}
+	out := make([]byte, 0, len(body)+1+len(extra))
+	out = append(out, body...)
+	if len(body) == 0 || body[len(body)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, extra...)
+	return out, nil
+}
+
+// readGutenberg returns the prepared text of the first n books in
+// txt-files.tar.zip. Books are the .txt members of txt-files.tar, in the
+// order they are stored. A newline separates books.
+func readGutenberg(path string, n int) (string, error) {
+	if n < 1 {
+		return "", fmt.Errorf("need at least 1 book")
+	}
+	z, err := zip.OpenReader(path)
+	if err != nil {
+		return "", err
+	}
+	defer z.Close()
+	var member *zip.File
+	for _, f := range z.File {
+		if f.Name == "txt-files.tar" || strings.HasSuffix(f.Name, "/txt-files.tar") {
+			member = f
+			break
+		}
+	}
+	if member == nil {
+		return "", fmt.Errorf("%s has no txt-files.tar", path)
+	}
+	r, err := member.Open()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	return readBooks(tar.NewReader(r), n)
+}
+
+// readBooks prepares the first n .txt files from tr.
+func readBooks(tr *tar.Reader, n int) (string, error) {
+	var b strings.Builder
+	got := 0
+	for got < n {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !hdr.FileInfo().Mode().IsRegular() || !strings.HasSuffix(hdr.Name, ".txt") {
+			continue
+		}
+		var buf strings.Builder
+		if _, err := io.Copy(&buf, tr); err != nil {
+			return "", err
+		}
+		got++
+		text := prepareBook(buf.String())
+		if text == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(text)
+	}
+	if got < n {
+		return "", fmt.Errorf("txt-files.tar.zip has %d books, want %d", got, n)
+	}
+	return b.String(), nil
+}
+
+// prepareBook strips a Project Gutenberg wrapper and normalizes newlines.
+func prepareBook(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(stripGutenberg(s))
 }
 
 // stripGutenberg drops the Project Gutenberg header and footer when the

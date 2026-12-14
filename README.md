@@ -1,10 +1,10 @@
 # Ego
 
-Ego trains a word-vector transformer on Shakespeare's works. The same network reconstructs its own weights.
+Ego trains a word-vector transformer on Shakespeare's works and the first 10 books in `txt-files.tar.zip`. The same network reconstructs its own weights.
 
-Word vectors and rows of the parameter vector are sequences of 64 floats. Both go through one causal stack: a position vector is added, then two pre-norm blocks, a final layer norm, and a map back to 64 floats. Each block is layer norm, causal self-attention, a residual, layer norm, a GELU feed-forward layer, and a residual. The Shakespeare configuration is context 64, width 64, 4 heads, feed-forward width 256, and 2 layers.
+Word vectors and rows of the parameter vector are sequences of 128 floats. Both go through one causal stack: a position vector is added, then two pre-norm blocks, a final layer norm, and a map back to 128 floats. Each block is layer norm, causal self-attention, a residual, layer norm, a GELU feed-forward layer, and a residual. The training configuration is context 128, width 128, 8 heads, feed-forward width 512, and 2 layers.
 
-The language loss scores the next word by a scaled dot product with that word's vector. Every distinct token has a vector. Those vectors stay outside the reconstructed parameter vector, train with the language loss, and are projected back onto the unit sphere. Reconstruction packs the parameter vector into rows of 64, shuffles the row order, and measures mean squared error against a detached copy of those parameters.
+The language loss scores the next word by a scaled dot product with that word's vector. Every distinct token has a vector. Those vectors stay outside the reconstructed parameter vector, train with the language loss, and are projected back onto the unit sphere. Reconstruction packs the parameter vector into rows of 128, shuffles the row order, and measures mean squared error against a detached copy of those parameters.
 
 Arithmetic is float32. Matrix products, dots, and Adam use the portable `simd` package.
 
@@ -20,7 +20,7 @@ GOEXPERIMENT=simd go run .
 GOEXPERIMENT=simd go run . -infer -prompt "To be, or not to be"
 ```
 
-`go run` reads `pg100.txt` from the current directory. When the Project Gutenberg start and end markers are present, the header and footer are removed. At the end of training the program writes `ego.weights`, which holds the parameters, the trained word vectors, and the vocabulary.
+`go run` reads `pg100.txt` and the first 10 `.txt` members of `txt-files.tar` inside `txt-files.tar.zip`, in archive order. When the Project Gutenberg start and end markers are present, the header and footer are removed. A newline separates the texts. At the end of training the program writes `ego.weights`, which holds the parameters, the trained word vectors, and the vocabulary.
 
 `-infer` loads that file and continues `-prompt`. It draws 32 continuations of 40 tokens at temperature 0.8 with the top 40 words kept, and prints the continuation with the highest probability. The prompt is split with the same rules as training. A word that is not in the saved vocabulary is an error.
 

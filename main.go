@@ -40,7 +40,7 @@ func main() {
 		return
 	}
 
-	raw, err := loadCorpus("pg100.txt")
+	raw, err := loadTrainingText()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ego: %s\n", err)
 		os.Exit(1)
@@ -48,17 +48,18 @@ func main() {
 	pieces := tokenize(string(raw))
 	lex := buildVocab(pieces, 0, vecWidth)
 	ids := lex.encode(pieces)
-	if len(ids) < 65 {
+	cfg := shakespeareConfig(len(lex.tok))
+	if len(ids) < cfg.ctx+1 {
 		fmt.Fprintf(os.Stderr, "ego: corpus is shorter than the context\n")
 		os.Exit(1)
 	}
 
 	rng := rand.New(rand.NewSource(1))
-	net := newLM(shakespeareConfig(len(lex.tok)), lex.vec, rng)
+	net := newLM(cfg, lex.vec, rng)
 	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
 
-	fmt.Printf("corpus %d bytes %d tokens words %d vector %d\n", len(raw), len(ids), len(lex.tok), lex.width)
+	fmt.Printf("corpus %d bytes %d tokens words %d vector %d books %d\n", len(raw), len(ids), len(lex.tok), lex.width, extraBooks)
 	fmt.Printf("transformer parameters %d layers %d width %d ff %d heads %d context %d\n",
 		len(net.p), len(net.layers), net.d, net.dff, net.heads, net.ctx)
 	fmt.Printf("negatives %d chance nll %.2f\n", nNeg, math.Log(float64(nNeg+1)))

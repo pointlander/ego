@@ -11,8 +11,8 @@ import (
 	"sync"
 )
 
-// vecWidth is the width of each word vector in the Shakespeare model.
-const vecWidth = 64
+// vecWidth is the width of each word vector.
+const vecWidth = 128
 
 // lmConfig is a pre-norm causal transformer.
 // Each block is layer norm, causal self-attention, a residual, layer norm,
@@ -22,15 +22,17 @@ type lmConfig struct {
 	words, ctx, d, heads, dff, layers int
 }
 
-// shakespeareConfig is the model trained on pg100.txt.
-// Word vectors and weight tokens both enter and leave as 64 floats.
+// shakespeareConfig is the model trained on pg100.txt and the first books
+// in txt-files.tar.zip. Width 128 and context 128 leave room for that
+// corpus. Each head is 16 floats wide, and the feed-forward layer is four
+// times the width.
 func shakespeareConfig(words int) lmConfig {
-	return lmConfig{words: words, ctx: 64, d: vecWidth, heads: 4, dff: 256, layers: 2}
+	return lmConfig{words: words, ctx: 128, d: vecWidth, heads: 8, dff: 512, layers: 2}
 }
 
 // lm is a word-vector transformer that reconstructs its own weights.
 // Word vectors and slices of the parameter vector share one path: d floats
-// in, the causal stack, d floats out. The Shakespeare model uses width 64.
+// in, the causal stack, d floats out. The training model uses width 128.
 // The language loss scores the next word by a dot product. There is no
 // vocabulary-sized matrix. Word vectors stay outside the reconstructed
 // parameter vector, train with the language loss, and stay on the unit sphere.

@@ -4,6 +4,9 @@
 # weights written at the end of training
 /ego.weights
 
+# extra training books
+/txt-files.tar.zip
+
 # go test -c
 *.test
 

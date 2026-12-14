@@ -106,18 +106,21 @@ func TestJointLearnsPattern(t *testing.T) {
 
 func TestSharedPath(t *testing.T) {
 	cfg := shakespeareConfig(4)
-	if cfg.d != 64 {
-		t.Fatalf("width %d", cfg.d)
+	if cfg.ctx != 128 || cfg.d != 128 || cfg.heads != 8 || cfg.dff != 512 || cfg.layers != 2 {
+		t.Fatalf("ctx %d width %d heads %d ff %d layers %d", cfg.ctx, cfg.d, cfg.heads, cfg.dff, cfg.layers)
 	}
-	m := newLM(cfg, unitVecs(4, 64, 1), rand.New(rand.NewSource(1)))
+	m := newLM(cfg, unitVecs(4, cfg.d, 1), rand.New(rand.NewSource(1)))
+	if len(m.p) != 429568 {
+		t.Fatalf("parameters %d", len(m.p))
+	}
 	ids := []int{1, 2, 0}
 	tp := m.forward(ids)
-	if len(tp.pred) != len(ids)*64 {
+	if len(tp.pred) != len(ids)*cfg.d {
 		t.Fatalf("pred %d", len(tp.pred))
 	}
-	x := make([]float32, len(ids)*64)
+	x := make([]float32, len(ids)*cfg.d)
 	for i, id := range ids {
-		copy(x[i*64:(i+1)*64], m.vecs[id*64:(id+1)*64])
+		copy(x[i*cfg.d:(i+1)*cfg.d], m.vecs[id*cfg.d:(id+1)*cfg.d])
 	}
 	got := m.forwardX(x, ids)
 	for i := range tp.pred {
