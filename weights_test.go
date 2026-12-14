@@ -25,6 +25,7 @@ func TestWeightsRoundTrip(t *testing.T) {
 	net.p[0] = 0.25
 	net.p[len(net.p)-1] = -0.5
 	net.vecs[1] = 0.125
+	net.bias[2] = -1.25
 	path := filepath.Join(t.TempDir(), "ego.weights")
 	if err := saveWeights(path, net, lex); err != nil {
 		t.Fatal(err)
@@ -47,6 +48,11 @@ func TestWeightsRoundTrip(t *testing.T) {
 	for i := range net.vecs {
 		if got.vecs[i] != net.vecs[i] {
 			t.Fatalf("vec %d got %.8g want %.8g", i, got.vecs[i], net.vecs[i])
+		}
+	}
+	for i := range net.bias {
+		if got.bias[i] != net.bias[i] {
+			t.Fatalf("bias %d got %.8g want %.8g", i, got.bias[i], net.bias[i])
 		}
 	}
 	for i, s := range lex.tok {

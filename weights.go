@@ -17,12 +17,12 @@ import (
 // weightsPath is the file written at the end of training and read by -infer.
 const weightsPath = "ego.weights"
 
-const weightsMagic = "EGO1"
+const weightsMagic = "EGO2"
 
-// saveWeights writes the parameters, the word vectors, and the vocabulary.
-// The word vectors are the trained ones, which live outside the parameter vector.
+// saveWeights writes the parameters, the word vectors, the biases, and the
+// vocabulary. The word vectors and biases live outside the parameter vector.
 func saveWeights(path string, net *lm, lex *lexicon) error {
-	if net == nil || lex == nil || len(lex.tok) != net.words || len(net.vecs) != net.words*net.d {
+	if net == nil || lex == nil || len(lex.tok) != net.words || len(net.vecs) != net.words*net.d || len(net.bias) != net.words {
 		return fmt.Errorf("weights do not match the lexicon")
 	}
 	f, err := os.Create(path)
@@ -57,6 +57,9 @@ func writeWeights(f *os.File, net *lm, lex *lexicon) error {
 		return err
 	}
 	if err := writeF32(w, net.vecs); err != nil {
+		return err
+	}
+	if err := writeF32(w, net.bias); err != nil {
 		return err
 	}
 	for _, tok := range lex.tok {
@@ -140,6 +143,10 @@ func readWeights(r io.Reader) (*lm, *lexicon, error) {
 	if err := readF32(r, vecs); err != nil {
 		return nil, nil, weightsErr(err)
 	}
+	bias := make([]float32, words)
+	if err := readF32(r, bias); err != nil {
+		return nil, nil, weightsErr(err)
+	}
 	tok := make([]string, 0, nTok)
 	id := make(map[string]int, nTok)
 	for i := 0; i < nTok; i++ {
@@ -164,6 +171,7 @@ func readWeights(r io.Reader) (*lm, *lexicon, error) {
 	lex := &lexicon{tok: tok, id: id, vec: vecs, width: d}
 	net := newLM(cfg, vecs, rand.New(rand.NewSource(1)))
 	copy(net.p, p)
+	copy(net.bias, bias)
 	return net, lex, nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"strings"
@@ -21,25 +22,38 @@ const (
 )
 
 // learn runs one joint update and returns the losses from before each part.
-// Reconstruction runs first, on the same path as the language model, with
-// the parameter rows in random order. It takes its own clipped step so the
-// two losses do not share one clip. The language loss then takes a second
-// step. Word vectors take their own step and return to the unit sphere.
-func learn(net *lm, opt, vecOpt *adam, batch []example, lr float32, rng *rand.Rand, nNeg int) (nll, mse, rel float32) {
-	target := append([]float32(nil), net.p...)
+// When recon is set, reconstruction runs first, on the same path as the
+// language model, with the parameter rows in random order. It takes its own
+// clipped step so the two losses do not share one clip. The language loss
+// then takes a second step. Word vectors and biases take their own step at
+// vecRate. Word vectors return to the unit sphere.
+func learn(net *lm, opt, vecOpt, biasOpt *adam, batch []example, rate, vecRate float32, rng *rand.Rand, nNeg int, ns *noise, recon bool) (nll, mse, rel float32) {
+	if recon {
+		target := append([]float32(nil), net.p...)
+		for i := range net.g {
+			net.g[i] = 0
+		}
+		mse, rel = net.reconstruct(target, parameterRows(len(net.p), net.d, rng))
+		opt.stepPlain(net.p, net.g, rate)
+	}
 	for i := range net.g {
 		net.g[i] = 0
 	}
-	mse, rel = net.reconstruct(target, parameterRows(len(net.p), net.d, rng))
-	opt.stepPlain(net.p, net.g, lr)
-	for i := range net.g {
-		net.g[i] = 0
-	}
-	nll = net.nll(batch, rng, nNeg)
-	opt.stepPlain(net.p, net.g, lr)
-	vecOpt.stepPlain(net.vecs, net.gVec, lr)
+	nll = net.nll(batch, rng, nNeg, ns)
+	opt.stepPlain(net.p, net.g, rate)
+	vecOpt.stepPlain(net.vecs, net.gVec, vecRate)
+	biasOpt.stepPlain(net.bias, net.gBias, vecRate)
 	net.normalizeVecs()
 	return nll, mse, rel
+}
+
+// scheduledLR falls linearly from base to a tenth of base across steps.
+func scheduledLR(base float32, step, steps int) float32 {
+	if steps <= 1 {
+		return base
+	}
+	frac := float32(step-1) / float32(steps-1)
+	return base * (1 - 0.9*frac)
 }
 
 func loadCorpus(path string) ([]byte, error) {
@@ -50,39 +64,38 @@ func loadCorpus(path string) ([]byte, error) {
 	return []byte(stripGutenberg(string(b))), nil
 }
 
-// loadTrainingText is pg100.txt followed by the first books in
-// txt-files.tar.zip. A newline separates the texts.
-func loadTrainingText() ([]byte, error) {
+// loadTrainingBooks is pg100.txt and then the first books in
+// txt-files.tar.zip. Each book is its own string.
+func loadTrainingBooks() ([]string, error) {
 	body, err := loadCorpus(corpusPath)
 	if err != nil {
 		return nil, err
+	}
+	var books []string
+	if s := strings.TrimSpace(string(body)); s != "" {
+		books = append(books, s)
 	}
 	extra, err := readGutenberg(booksPath, extraBooks)
 	if err != nil {
 		return nil, err
 	}
-	if extra == "" {
-		return body, nil
+	books = append(books, extra...)
+	if len(books) == 0 {
+		return nil, fmt.Errorf("empty corpus")
 	}
-	out := make([]byte, 0, len(body)+1+len(extra))
-	out = append(out, body...)
-	if len(body) == 0 || body[len(body)-1] != '\n' {
-		out = append(out, '\n')
-	}
-	out = append(out, extra...)
-	return out, nil
+	return books, nil
 }
 
 // readGutenberg returns the prepared text of the first n books in
 // txt-files.tar.zip. Books are the .txt members of txt-files.tar, in the
-// order they are stored. A newline separates books.
-func readGutenberg(path string, n int) (string, error) {
+// order they are stored. Empty books are skipped and still count toward n.
+func readGutenberg(path string, n int) ([]string, error) {
 	if n < 1 {
-		return "", fmt.Errorf("need at least 1 book")
+		return nil, fmt.Errorf("need at least 1 book")
 	}
 	z, err := zip.OpenReader(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer z.Close()
 	var member *zip.File
@@ -93,19 +106,19 @@ func readGutenberg(path string, n int) (string, error) {
 		}
 	}
 	if member == nil {
-		return "", fmt.Errorf("%s has no txt-files.tar", path)
+		return nil, fmt.Errorf("%s has no txt-files.tar", path)
 	}
 	r, err := member.Open()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer r.Close()
 	return readBooks(tar.NewReader(r), n)
 }
 
 // readBooks prepares the first n .txt files from tr.
-func readBooks(tr *tar.Reader, n int) (string, error) {
-	var b strings.Builder
+func readBooks(tr *tar.Reader, n int) ([]string, error) {
+	var books []string
 	got := 0
 	for got < n {
 		hdr, err := tr.Next()
@@ -113,29 +126,26 @@ func readBooks(tr *tar.Reader, n int) (string, error) {
 			break
 		}
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if !hdr.FileInfo().Mode().IsRegular() || !strings.HasSuffix(hdr.Name, ".txt") {
 			continue
 		}
 		var buf strings.Builder
 		if _, err := io.Copy(&buf, tr); err != nil {
-			return "", err
+			return nil, err
 		}
 		got++
 		text := prepareBook(buf.String())
 		if text == "" {
 			continue
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(text)
+		books = append(books, text)
 	}
 	if got < n {
-		return "", fmt.Errorf("txt-files.tar.zip has %d books, want %d", got, n)
+		return nil, fmt.Errorf("txt-files.tar.zip has %d books, want %d", got, n)
 	}
-	return b.String(), nil
+	return books, nil
 }
 
 // prepareBook strips a Project Gutenberg wrapper and normalizes newlines.
@@ -183,26 +193,163 @@ func parameterRows(n, d int, rng *rand.Rand) []int {
 	return order
 }
 
-// nextBatch reads n non-overlapping windows of ctx tokens. Each window's
-// target is the following token. The cursor wraps to the start of data.
-func nextBatch(data []int, pos *int, ctx, n int) []example {
-	need := ctx + 1
-	if len(data) < need {
+// holdOut keeps the last 5% of ids as a frozen slice. The training remainder
+// stays at least two tokens when the book is long enough to split.
+func holdOut(ids []int) (train, held []int) {
+	if len(ids) < 4 {
+		return append([]int(nil), ids...), nil
+	}
+	n := len(ids) / 20
+	if n < 1 {
+		n = 1
+	}
+	if len(ids)-n < 2 {
+		n = len(ids) - 2
+	}
+	if n < 1 {
+		return append([]int(nil), ids...), nil
+	}
+	return append([]int(nil), ids[:len(ids)-n]...), append([]int(nil), ids[len(ids)-n:]...)
+}
+
+// heldBatch cuts each held-out book into windows that stay inside that book.
+func heldBatch(books [][]int, ctx int) []example {
+	var out []example
+	for _, ids := range books {
+		for at := 0; at+1 < len(ids); {
+			n := ctx
+			if at+n >= len(ids) {
+				n = len(ids) - at - 1
+			}
+			if n < 1 {
+				break
+			}
+			in := make([]int, n)
+			tgt := make([]int, n)
+			for j := 0; j < n; j++ {
+				in[j] = ids[at+j]
+				tgt[j] = ids[at+j+1]
+			}
+			out = append(out, example{in: in, tgt: tgt})
+			at += n
+		}
+	}
+	return out
+}
+
+// nextBatch draws n windows. Each window is a random span inside one book,
+// and its target is the following token. Books are chosen in proportion to
+// how many spans they contain.
+func nextBatch(books [][]int, ctx, n int, rng *rand.Rand) []example {
+	if ctx < 1 || n < 1 || rng == nil {
+		panic("batch")
+	}
+	weight := make([]int, len(books))
+	total := 0
+	for i, ids := range books {
+		if len(ids) < 2 {
+			continue
+		}
+		width := ctx
+		if len(ids)-1 < width {
+			width = len(ids) - 1
+		}
+		starts := len(ids) - width
+		weight[i] = starts
+		total += starts
+	}
+	if total == 0 {
 		panic("corpus shorter than the context")
 	}
 	batch := make([]example, n)
 	for i := 0; i < n; i++ {
-		if *pos+need > len(data) {
-			*pos = 0
+		pick := rng.Intn(total)
+		b := 0
+		for pick >= weight[b] {
+			pick -= weight[b]
+			b++
 		}
-		in := make([]int, ctx)
-		tgt := make([]int, ctx)
-		for j := 0; j < ctx; j++ {
-			in[j] = data[*pos+j]
-			tgt[j] = data[*pos+j+1]
+		ids := books[b]
+		width := ctx
+		if len(ids)-1 < width {
+			width = len(ids) - 1
+		}
+		start := pick
+		in := make([]int, width)
+		tgt := make([]int, width)
+		for j := 0; j < width; j++ {
+			in[j] = ids[start+j]
+			tgt[j] = ids[start+j+1]
 		}
 		batch[i] = example{in: in, tgt: tgt}
-		*pos += ctx
 	}
 	return batch
+}
+
+// noise draws word ids with probability proportional to count^0.75.
+// A count of zero is never drawn.
+type noise struct {
+	alias []int
+	prob  []float32
+}
+
+func newNoise(counts []int) *noise {
+	n := len(counts)
+	if n == 0 {
+		return nil
+	}
+	w := make([]float64, n)
+	var sum float64
+	for i, c := range counts {
+		if c > 0 {
+			w[i] = math.Pow(float64(c), 0.75)
+			sum += w[i]
+		}
+	}
+	if sum == 0 {
+		return nil
+	}
+	scaled := make([]float64, n)
+	for i := range w {
+		scaled[i] = w[i] * float64(n) / sum
+	}
+	prob := make([]float32, n)
+	alias := make([]int, n)
+	var small, large []int
+	for i, s := range scaled {
+		if s < 1 {
+			small = append(small, i)
+		} else {
+			large = append(large, i)
+		}
+	}
+	for len(small) > 0 && len(large) > 0 {
+		s := small[len(small)-1]
+		small = small[:len(small)-1]
+		l := large[len(large)-1]
+		large = large[:len(large)-1]
+		prob[s] = float32(scaled[s])
+		alias[s] = l
+		scaled[l] += scaled[s] - 1
+		if scaled[l] < 1 {
+			small = append(small, l)
+		} else {
+			large = append(large, l)
+		}
+	}
+	for _, i := range small {
+		prob[i] = 1
+	}
+	for _, i := range large {
+		prob[i] = 1
+	}
+	return &noise{alias: alias, prob: prob}
+}
+
+func (ns *noise) draw(rng *rand.Rand) int {
+	i := rng.Intn(len(ns.alias))
+	if rng.Float32() < ns.prob[i] {
+		return i
+	}
+	return ns.alias[i]
 }

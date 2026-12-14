@@ -14,11 +14,13 @@ func TestLMGradient(t *testing.T) {
 	cfg := lmConfig{words: 5, ctx: 3, d: 4, heads: 2, dff: 6, layers: 2}
 	m := newLM(cfg, unitVecs(5, 4, 2), rand.New(rand.NewSource(1)))
 	ex := example{in: []int{1, 2, 0}, tgt: []int{2, 0, 4}}
-	nll := m.nll([]example{ex}, nil, 0)
+	nll := m.nll([]example{ex}, nil, 0, nil)
 	gotP := append([]float32(nil), m.g...)
 	gotV := append([]float32(nil), m.gVec...)
+	gotB := append([]float32(nil), m.gBias...)
 	checkGrad(t, "parameter", m.p, gotP, func() float32 { return lmLoss(m, ex) })
 	checkGrad(t, "vector", m.vecs, gotV, func() float32 { return lmLoss(m, ex) })
+	checkGrad(t, "bias", m.bias, gotB, func() float32 { return lmLoss(m, ex) })
 	if nll < 0 {
 		t.Fatalf("loss %.6g", nll)
 	}
@@ -57,20 +59,19 @@ func TestLMLearnsPattern(t *testing.T) {
 	net := newLM(cfg, unitVecs(4, 8, 2), rand.New(rand.NewSource(1)))
 	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
-	data := []int{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
-	var pos int
-	first := net.nll(nextBatch(data, &pos, net.ctx, 4), nil, 0)
+	data := [][]int{{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}}
+	rng := rand.New(rand.NewSource(1))
+	first := net.nll(nextBatch(data, net.ctx, 4, rng), nil, 0, nil)
 	for i := range net.g {
 		net.g[i] = 0
 	}
-	pos = 0
 	var last float32
 	for range 80 {
-		batch := nextBatch(data, &pos, net.ctx, 4)
+		batch := nextBatch(data, net.ctx, 4, rng)
 		for i := range net.g {
 			net.g[i] = 0
 		}
-		last = net.nll(batch, nil, 0)
+		last = net.nll(batch, nil, 0, nil)
 		opt.stepPlain(net.p, net.g, 1e-2)
 		vecOpt.stepPlain(net.vecs, net.gVec, 1e-2)
 		net.normalizeVecs()
@@ -86,15 +87,14 @@ func TestJointLearnsPattern(t *testing.T) {
 	net := newLM(cfg, unitVecs(4, 8, 2), rng)
 	opt := newAdam(len(net.p))
 	vecOpt := newAdam(len(net.vecs))
-	data := []int{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
-	var pos int
-	first, _, _ := learn(net, opt, vecOpt, nextBatch(data, &pos, net.ctx, 4), 1e-2, rng, 0)
+	biasOpt := newAdam(len(net.bias))
+	data := [][]int{{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}}
+	first, _, _ := learn(net, opt, vecOpt, biasOpt, nextBatch(data, net.ctx, 4, rng), 1e-2, 1e-2, rng, 0, nil, true)
 	var last float32
-	pos = 0
 	for range 40 {
-		batch := nextBatch(data, &pos, net.ctx, 4)
+		batch := nextBatch(data, net.ctx, 4, rng)
 		var mse, rel float32
-		last, mse, rel = learn(net, opt, vecOpt, batch, 1e-2, rng, 0)
+		last, mse, rel = learn(net, opt, vecOpt, biasOpt, batch, 1e-2, 1e-2, rng, 0, nil, true)
 		if math.IsNaN(float64(last)) || math.IsNaN(float64(mse)) || math.IsNaN(float64(rel)) {
 			t.Fatal("diverged")
 		}
@@ -110,7 +110,7 @@ func TestSharedPath(t *testing.T) {
 		t.Fatalf("ctx %d width %d heads %d ff %d layers %d", cfg.ctx, cfg.d, cfg.heads, cfg.dff, cfg.layers)
 	}
 	m := newLM(cfg, unitVecs(4, cfg.d, 1), rand.New(rand.NewSource(1)))
-	if len(m.p) != 429568 {
+	if len(m.p) != 415232 {
 		t.Fatalf("parameters %d", len(m.p))
 	}
 	ids := []int{1, 2, 0}
@@ -283,14 +283,10 @@ func TestWordVectors(t *testing.T) {
 		t.Fatalf("norm %.10g err %.10g", norm, norm-1)
 	}
 	wordVector("kings", b)
-	var same int
-	for i := range a {
-		if a[i] == b[i] {
-			same++
-		}
-	}
-	if same == len(a) {
-		t.Fatal("different words share a vector")
+	kingKings := dot32(a, b)
+	wordVector("xylophone", b)
+	if kingKings <= dot32(a, b) {
+		t.Fatalf("king is nearer xylophone (%.4f) than kings (%.4f)", dot32(a, b), kingKings)
 	}
 	lex := buildVocab([]string{"king", "kings", "\n", "king"}, 0, vecWidth)
 	if len(lex.tok) != 3 || len(lex.vec) != 3*vecWidth {
@@ -324,7 +320,7 @@ func lmLoss(m *lm, ex example) float32 {
 		scores := make([]float32, m.words)
 		for w := 0; w < m.words; w++ {
 			base := w * d
-			s := dot32(pred, m.vecs[base:base+d]) * scale
+			s := dot32(pred, m.vecs[base:base+d])*scale + m.bias[w]
 			scores[w] = s
 			if s > max {
 				max = s

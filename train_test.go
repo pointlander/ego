@@ -8,6 +8,8 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,10 +75,94 @@ func TestReadGutenbergTakesFirstBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "Alpha.\nBeta." {
-		t.Fatalf("readGutenberg = %q", got)
+	if len(got) != 2 || got[0] != "Alpha." || got[1] != "Beta." {
+		t.Fatalf("readGutenberg = %#v", got)
 	}
 	if _, err := readGutenberg(path, 4); err == nil {
 		t.Fatal("expected an error when fewer than 4 books are present")
+	}
+}
+
+func TestHoldOutKeepsTheTail(t *testing.T) {
+	ids := make([]int, 100)
+	for i := range ids {
+		ids[i] = i
+	}
+	train, held := holdOut(ids)
+	if len(train) != 95 || len(held) != 5 || held[0] != 95 || train[94] != 94 {
+		t.Fatalf("train %d held %v", len(train), held)
+	}
+}
+
+func TestBatchStaysInBook(t *testing.T) {
+	books := [][]int{
+		{1, 1, 1, 1, 1, 1},
+		{2, 2, 2, 2, 2, 2},
+	}
+	rng := rand.New(rand.NewSource(1))
+	batch := nextBatch(books, 4, 40, rng)
+	if len(batch) != 40 {
+		t.Fatalf("batch %d", len(batch))
+	}
+	for _, ex := range batch {
+		if len(ex.in) != 4 || len(ex.tgt) != 4 {
+			t.Fatalf("window %d", len(ex.in))
+		}
+		want := ex.in[0]
+		for _, id := range ex.in {
+			if id != want {
+				t.Fatal("window crossed books")
+			}
+		}
+		for _, id := range ex.tgt {
+			if id != want {
+				t.Fatal("target crossed books")
+			}
+		}
+	}
+}
+
+func TestNoisePrefersFrequentWords(t *testing.T) {
+	ns := newNoise([]int{1000, 1, 1, 1})
+	rng := rand.New(rand.NewSource(1))
+	hit := 0
+	for range 400 {
+		if ns.draw(rng) == 0 {
+			hit++
+		}
+	}
+	if hit < 300 {
+		t.Fatalf("frequent draws %d", hit)
+	}
+	quiet := newNoise([]int{0, 5, 5})
+	for range 200 {
+		if quiet.draw(rng) == 0 {
+			t.Fatal("a zero count was drawn")
+		}
+	}
+}
+
+func TestHeldBatchStaysInBook(t *testing.T) {
+	got := heldBatch([][]int{{1, 1, 1, 1, 1}, {2, 2, 2}}, 3)
+	if len(got) != 3 {
+		t.Fatalf("windows %d", len(got))
+	}
+	for _, ex := range got {
+		want := ex.in[0]
+		for i, id := range ex.in {
+			if id != want || ex.tgt[i] != want {
+				t.Fatal("window crossed books")
+			}
+		}
+	}
+}
+
+func TestScheduledLR(t *testing.T) {
+	if scheduledLR(1, 1, 1) != 1 {
+		t.Fatal("single step")
+	}
+	end := scheduledLR(1e-3, 8, 8)
+	if math.Abs(float64(end-1e-4)) > 1e-8 {
+		t.Fatalf("end %.8g", end)
 	}
 }

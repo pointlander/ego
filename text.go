@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"hash/fnv"
 	"math/rand"
 	"sort"
@@ -111,15 +112,52 @@ func buildVocab(pieces []string, size, width int) *lexicon {
 	return lex
 }
 
-// wordVector writes the initial unit vector for s. Training moves it.
+// wordVector writes the initial unit vector for s. The vector is the
+// normalized sum of character n-grams, so related spellings start near
+// each other. Training moves it.
 func wordVector(s string, dst []float32) {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	rng := rand.New(rand.NewSource(int64(h.Sum64())))
-	var sum float32
 	for i := range dst {
-		v := float32(rng.NormFloat64())
-		dst[i] = v
+		dst[i] = 0
+	}
+	marked := []rune("<" + s + ">")
+	add := func(g []rune) {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(string(g)))
+		rng := rand.New(rand.NewSource(int64(h.Sum64())))
+		for i := range dst {
+			dst[i] += float32(rng.NormFloat64())
+		}
+	}
+	add(marked)
+	for n := 3; n <= 5; n++ {
+		if len(marked) < n {
+			continue
+		}
+		for i := 0; i+n <= len(marked); i++ {
+			add(marked[i : i+n])
+		}
+	}
+	normalize32(dst)
+}
+
+// rowIdentity writes a unit vector that names one parameter row.
+// The same row always gets the same vector.
+func rowIdentity(dst []float32, row int) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(row))
+	h := fnv.New64a()
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(b[:])
+	rng := rand.New(rand.NewSource(int64(h.Sum64())))
+	for i := range dst {
+		dst[i] = float32(rng.NormFloat64())
+	}
+	normalize32(dst)
+}
+
+func normalize32(dst []float32) {
+	var sum float32
+	for _, v := range dst {
 		sum += v * v
 	}
 	if sum == 0 {

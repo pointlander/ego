@@ -5,11 +5,16 @@
 package main
 
 import (
+	"math"
 	"math/rand"
 	"runtime"
 	"slices"
 	"sync"
 )
+
+// rowIDScale keeps a row's identity on the same scale as the initial weights,
+// so the parameter values in that row stay visible.
+const rowIDScale = 0.02
 
 // vecWidth is the width of each word vector.
 const vecWidth = 128
@@ -33,16 +38,17 @@ func shakespeareConfig(words int) lmConfig {
 // lm is a word-vector transformer that reconstructs its own weights.
 // Word vectors and slices of the parameter vector share one path: d floats
 // in, the causal stack, d floats out. The training model uses width 128.
-// The language loss scores the next word by a dot product. There is no
-// vocabulary-sized matrix. Word vectors stay outside the reconstructed
-// parameter vector, train with the language loss, and stay on the unit sphere.
+// The language loss scores the next word by a dot product plus a learned bias.
+// There is no vocabulary-sized matrix. Word vectors and biases stay outside
+// the reconstructed parameter vector. Word vectors train with the language
+// loss and stay on the unit sphere. The bias does not.
 type lm struct {
 	words, ctx, d, heads, dff int
 	p, g                      []float32
 	vecs, gVec                []float32
+	bias, gBias               []float32
 	layers                    []block
 
-	pos        int
 	lnfw, lnfb int
 	out        int
 }
@@ -51,6 +57,7 @@ type block struct {
 	ln1w, ln1b     int
 	wq, wk, wv, wo int
 	bq, bk, bv, bo int
+	rel            int
 	ln2w, ln2b     int
 	w1, b1, w2, b2 int
 }
@@ -66,10 +73,12 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 	n := lmParams(cfg)
 	m := &lm{
 		words: cfg.words, ctx: ctx, d: d, heads: cfg.heads, dff: dff,
-		p:    make([]float32, n),
-		g:    make([]float32, n),
-		vecs: vecs,
-		gVec: make([]float32, len(vecs)),
+		p:     make([]float32, n),
+		g:     make([]float32, n),
+		vecs:  vecs,
+		gVec:  make([]float32, len(vecs)),
+		bias:  make([]float32, cfg.words),
+		gBias: make([]float32, cfg.words),
 	}
 	o := 0
 	take := func(size int) int {
@@ -77,13 +86,13 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 		o += size
 		return at
 	}
-	m.pos = take(ctx * d)
 	m.layers = make([]block, cfg.layers)
 	for i := range m.layers {
 		m.layers[i] = block{
 			ln1w: take(d), ln1b: take(d),
 			wq: take(d * d), wk: take(d * d), wv: take(d * d), wo: take(d * d),
 			bq: take(d), bk: take(d), bv: take(d), bo: take(d),
+			rel:  take(cfg.heads * ctx),
 			ln2w: take(d), ln2b: take(d),
 			w1: take(d * dff), b1: take(dff),
 			w2: take(dff * d), b2: take(d),
@@ -96,7 +105,6 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 		panic("lm parameter layout does not match the count")
 	}
 	const std = 0.02
-	initLM(rng, m.p[m.pos:m.pos+ctx*d], std)
 	initLM(rng, m.p[m.out:m.out+d*d], std)
 	for _, layer := range m.layers {
 		initLM(rng, m.p[layer.wq:layer.wq+d*d], std)
@@ -119,8 +127,9 @@ func newLM(cfg lmConfig, vecs []float32, rng *rand.Rand) *lm {
 
 func lmParams(cfg lmConfig) int {
 	d, ctx, dff := cfg.d, cfg.ctx, cfg.dff
-	per := 2*d + 4*d*d + 4*d + 2*d + d*dff + dff + dff*d + d
-	return ctx*d + cfg.layers*per + 2*d + d*d
+	// Each layer adds a relative-position bias of heads*ctx.
+	per := 2*d + 4*d*d + 4*d + cfg.heads*ctx + 2*d + d*dff + dff + dff*d + d
+	return cfg.layers*per + 2*d + d*d
 }
 
 func initLM(rng *rand.Rand, w []float32, std float32) {
@@ -169,10 +178,10 @@ func (m *lm) forward(ids []int) lmTape {
 }
 
 // forwardX is the shared data path. x is t vectors of width d, with
-// t at most the context length. Each vector is added to that step's
-// position vector and run through the causal stack. The output has the
-// same shape as x. ids is kept for the language-model backward; weight
-// reconstruction passes nil.
+// t at most the context length. Relative position is added inside
+// attention, so a token keeps the same neighbors when a window slides.
+// The output has the same shape as x. ids is kept for the language-model
+// backward; weight reconstruction passes nil.
 func (m *lm) forwardX(x []float32, ids []int) lmTape {
 	d := m.d
 	if d < 1 || len(x)%d != 0 {
@@ -186,18 +195,14 @@ func (m *lm) forwardX(x []float32, ids []int) lmTape {
 		panic("id length")
 	}
 	h := make([]float32, len(x))
-	pos := m.w(m.pos, m.ctx*d)
-	for i := 0; i < t; i++ {
-		row := h[i*d : (i+1)*d]
-		copy(row, x[i*d:(i+1)*d])
-		axpy(1, pos[i*d:(i+1)*d], row)
-	}
+	copy(h, x)
 	blocks := make([]blockTape, len(m.layers))
 	for li, layer := range m.layers {
 		n1 := lnForward(h, m.w(layer.ln1w, d), m.w(layer.ln1b, d), t, d)
 		ay, attn := mhaForward(n1.y,
 			m.w(layer.wq, d*d), m.w(layer.wk, d*d), m.w(layer.wv, d*d), m.w(layer.wo, d*d),
 			m.w(layer.bq, d), m.w(layer.bk, d), m.w(layer.bv, d), m.w(layer.bo, d),
+			m.w(layer.rel, m.heads*m.ctx),
 			t, d, m.heads)
 		r1 := addVec(h, ay)
 		n2 := lnForward(r1, m.w(layer.ln2w, d), m.w(layer.ln2b, d), t, d)
@@ -212,10 +217,12 @@ func (m *lm) forwardX(x []float32, ids []int) lmTape {
 
 // backward accumulates the gradient of the mean next-word loss.
 // Each position scores the target word and either every word or nNeg other
-// words. nNeg <= 0 scores the whole lexicon. inv is 1 over the batch tokens.
-// The returned value is the sum of token losses. Word-vector gradients
-// accumulate into m.gVec, which this function does not clear.
-func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg int) float32 {
+// words. nNeg <= 0 scores the whole lexicon. ns, when set, draws those other
+// words with probability proportional to count^0.75. inv is 1 over the batch
+// tokens. The returned value is the sum of token losses. Word-vector and
+// bias gradients accumulate into m.gVec and m.gBias, which this function
+// does not clear.
+func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg int, ns *noise) float32 {
 	t, d := len(tp.ids), m.d
 	if len(tgt) != t {
 		panic("target length")
@@ -225,7 +232,7 @@ func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg in
 	var nll float32
 	for i := 0; i < t; i++ {
 		pred := tp.pred[i*d : (i+1)*d]
-		classes := m.classes(tgt[i], rng, nNeg)
+		classes := m.classes(tgt[i], rng, nNeg, ns)
 		nll += m.scoreGrad(pred, dPred[i*d:(i+1)*d], tgt[i], classes, scale, inv)
 	}
 
@@ -238,8 +245,7 @@ func (m *lm) backward(tp lmTape, tgt []int, inv float32, rng *rand.Rand, nNeg in
 }
 
 // backwardPred backpropagates a gradient on the output vectors through the
-// shared stack. The result is the gradient at the input vectors, before
-// position is added. Position gradients are added into m.g.
+// shared stack. The result is the gradient at the input vectors.
 func (m *lm) backwardPred(tp lmTape, dPred []float32) []float32 {
 	d := m.d
 	if len(dPred) == 0 || len(dPred)%d != 0 || len(dPred) != len(tp.pred) {
@@ -252,19 +258,17 @@ func (m *lm) backwardPred(tp lmTape, dPred []float32) []float32 {
 	for li := len(m.layers) - 1; li >= 0; li-- {
 		dH = m.backwardBlock(m.layers[li], tp.blocks[li], dH)
 	}
-	gPos := m.dw(m.pos, m.ctx*d)
-	for i := 0; i < t; i++ {
-		axpy(1, dH[i*d:(i+1)*d], gPos[i*d:(i+1)*d])
-	}
 	return dH
 }
 
 // reconstruct runs the parameter vector through the same path as word vectors.
-// The vector is cut into rows of width d. order is a permutation of those
-// rows; a nil order keeps index order. The target is detached. Its gradient
-// is not taken. Input gradients are added into m.g because the input is the
-// parameter vector. m.g is not cleared. The mean squared error and the
-// relative error are unscaled.
+// The vector is cut into rows of width d. Each row is added to a unit vector
+// of its index, scaled by rowIDScale, so a shuffled window still names the
+// parameter it is copying. order is a permutation of those rows; a nil order
+// keeps index order. The target is detached. Its gradient is not taken.
+// Input gradients are added into m.g because the input contains the parameter
+// vector. m.g is not cleared. The mean squared error and the relative error
+// are unscaled.
 func (m *lm) reconstruct(target []float32, order []int) (mse, rel float32) {
 	if len(target) != len(m.p) || len(m.p) == 0 {
 		panic("reconstruct target")
@@ -300,6 +304,7 @@ func (m *lm) reconstruct(target []float32, order []int) (mse, rel float32) {
 		wm := *m
 		wm.g = gAE
 		x := make([]float32, nwin*d)
+		id := make([]float32, d)
 		src := make([]int, nwin)
 		raw := make([]int, nwin)
 		for ti := 0; ti < nwin; ti++ {
@@ -311,6 +316,8 @@ func (m *lm) reconstruct(target []float32, order []int) (mse, rel float32) {
 			src[ti] = begin
 			raw[ti] = end - begin
 			copy(x[ti*d:ti*d+raw[ti]], m.p[begin:end])
+			rowIdentity(id, order[at+ti])
+			axpy(rowIDScale, id[:raw[ti]], x[ti*d:ti*d+raw[ti]])
 		}
 		tp := wm.forwardX(x, nil)
 		dPred := make([]float32, len(x))
@@ -377,8 +384,9 @@ func (m *lm) reconstruct(target []float32, order []int) (mse, rel float32) {
 }
 
 // classes is the target followed by other word ids. nNeg <= 0, or a request
-// for every other word, returns the whole lexicon.
-func (m *lm) classes(tgt int, rng *rand.Rand, nNeg int) []int {
+// for every other word, returns the whole lexicon. A nil noise table draws
+// the others uniformly. Otherwise they are drawn from that table.
+func (m *lm) classes(tgt int, rng *rand.Rand, nNeg int, ns *noise) []int {
 	if tgt < 0 || tgt >= m.words {
 		panic("token id")
 	}
@@ -394,8 +402,19 @@ func (m *lm) classes(tgt int, rng *rand.Rand, nNeg int) []int {
 	}
 	ids := make([]int, 1, nNeg+1)
 	ids[0] = tgt
-	for len(ids) < nNeg+1 {
-		id := rng.Intn(m.words)
+	tries := 0
+	limit := nNeg * 4
+	if limit < 16 {
+		limit = 16
+	}
+	for len(ids) < nNeg+1 && tries < limit {
+		tries++
+		var id int
+		if ns == nil {
+			id = rng.Intn(m.words)
+		} else {
+			id = ns.draw(rng)
+		}
 		dup := false
 		for _, have := range ids {
 			if have == id {
@@ -421,7 +440,7 @@ func (m *lm) scoreGrad(pred, dPred []float32, tgt int, classes []int, scale, inv
 			tIndex = k
 		}
 		base := id * d
-		s := dot32(pred, m.vecs[base:base+d]) * scale
+		s := dot32(pred, m.vecs[base:base+d])*scale + m.bias[id]
 		scores[k] = s
 		if s > max {
 			max = s
@@ -439,11 +458,13 @@ func (m *lm) scoreGrad(pred, dPred []float32, tgt int, classes []int, scale, inv
 	}
 	invSum := 1 / sum
 	for k, id := range classes {
-		ds := scores[k] * invSum
+		db := scores[k] * invSum
 		if k == tIndex {
-			ds -= 1
+			db -= 1
 		}
-		ds *= inv * scale
+		db *= inv
+		m.gBias[id] += db
+		ds := db * scale
 		base := id * d
 		axpy(ds, m.vecs[base:base+d], dPred)
 		axpy(ds, pred, m.gVec[base:base+d])
@@ -478,7 +499,8 @@ func (m *lm) backwardBlock(layer block, tp blockTape, dH []float32) []float32 {
 	dN1 := mhaBackward(tp.mha,
 		m.w(layer.wq, d*d), m.w(layer.wk, d*d), m.w(layer.wv, d*d), m.w(layer.wo, d*d),
 		m.dw(layer.wq, d*d), m.dw(layer.wk, d*d), m.dw(layer.wv, d*d), m.dw(layer.wo, d*d),
-		m.dw(layer.bq, d), m.dw(layer.bk, d), m.dw(layer.bv, d), m.dw(layer.bo, d), dR1)
+		m.dw(layer.bq, d), m.dw(layer.bk, d), m.dw(layer.bv, d), m.dw(layer.bo, d),
+		m.dw(layer.rel, m.heads*m.ctx), dR1)
 	dIn := lnBackward(tp.ln1, m.w(layer.ln1w, d), m.dw(layer.ln1w, d), m.dw(layer.ln1b, d), dN1)
 	for i := range dIn {
 		dIn[i] += dR1[i]
@@ -487,10 +509,14 @@ func (m *lm) backwardBlock(layer block, tp blockTape, dH []float32) []float32 {
 }
 
 // nll is the mean next-word loss. nNeg <= 0 scores every word vector.
-// Transformer gradients accumulate into m.g. Word-vector gradients replace m.gVec.
-func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float32 {
+// Transformer gradients accumulate into m.g. Word-vector and bias gradients
+// replace m.gVec and m.gBias.
+func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int, ns *noise) float32 {
 	for i := range m.gVec {
 		m.gVec[i] = 0
+	}
+	for i := range m.gBias {
+		m.gBias[i] = 0
 	}
 	n := 0
 	for _, ex := range batch {
@@ -503,9 +529,29 @@ func (m *lm) nll(batch []example, rng *rand.Rand, nNeg int) float32 {
 	var sum float32
 	for _, ex := range batch {
 		tp := m.forward(ex.in)
-		sum += m.backward(tp, ex.tgt, inv, rng, nNeg)
+		sum += m.backward(tp, ex.tgt, inv, rng, nNeg, ns)
 	}
 	return sum / float32(n)
+}
+
+// initBias sets each bias to the smoothed log frequency of that word.
+func (m *lm) initBias(counts []int) {
+	if len(counts) != m.words {
+		panic("bias counts")
+	}
+	sum := float64(m.words)
+	for _, c := range counts {
+		if c > 0 {
+			sum += float64(c)
+		}
+	}
+	for i, c := range counts {
+		n := 1.0
+		if c > 0 {
+			n += float64(c)
+		}
+		m.bias[i] = float32(math.Log(n / sum))
+	}
 }
 
 // sample continues prompt by n tokens. Each step predicts a vector and
@@ -538,7 +584,7 @@ func (m *lm) sampleScored(rng *rand.Rand, prompt []int, n int, temp float32, top
 		scale := fsqrt(float32(m.d))
 		for i := 0; i < m.words; i++ {
 			base := i * m.d
-			scores[i] = dot32(pred, m.vecs[base:base+m.d]) * scale
+			scores[i] = dot32(pred, m.vecs[base:base+m.d])*scale + m.bias[i]
 		}
 		id, lp := sampleRow(rng, scores, temp, topK)
 		ids = append(ids, id)
@@ -692,8 +738,12 @@ type mhaTape struct {
 	t, d, h, dh int
 }
 
-func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float32, t, d, h int) ([]float32, mhaTape) {
+func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo, rel []float32, t, d, h int) ([]float32, mhaTape) {
 	dh := d / h
+	if h < 1 || len(rel)%h != 0 {
+		panic("relative position")
+	}
+	span := len(rel) / h
 	q := mul(x, wq, t, d, d)
 	k := mul(x, wk, t, d, d)
 	v := mul(x, wv, t, d, d)
@@ -708,9 +758,13 @@ func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float32, t, d, h int) ([]flo
 		for i := 0; i < t; i++ {
 			max := finf()
 			for j := 0; j <= i; j++ {
+				dist := i - j
+				if dist >= span {
+					panic("relative position")
+				}
 				qs := q[i*d+head*dh : i*d+head*dh+dh]
 				ks := k[j*d+head*dh : j*d+head*dh+dh]
-				s := dot32(qs, ks) * scale
+				s := dot32(qs, ks)*scale + rel[head*span+dist]
 				scores[j] = s
 				if s > max {
 					max = s
@@ -738,7 +792,7 @@ func mhaForward(x, wq, wk, wv, wo, bq, bk, bv, bo []float32, t, d, h int) ([]flo
 	return y, mhaTape{x: x, q: q, k: k, v: v, attn: attn, ctx: ctx, t: t, d: d, h: h, dh: dh}
 }
 
-func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo, dy []float32) []float32 {
+func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo, grel, dy []float32) []float32 {
 	t, d, h, dh := tp.t, tp.d, tp.h, tp.dh
 	dCtx := make([]float32, t*d)
 	mulBackward(tp.ctx, wo, dy, t, d, d, dCtx, gwo)
@@ -759,6 +813,10 @@ func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo
 	}
 
 	scale := 1 / fsqrt(float32(dh))
+	if h < 1 || len(grel)%h != 0 {
+		panic("relative position")
+	}
+	span := len(grel) / h
 	dQ := make([]float32, t*d)
 	dK := make([]float32, t*d)
 	for head := 0; head < h; head++ {
@@ -768,10 +826,16 @@ func mhaBackward(tp mhaTape, wq, wk, wv, wo, gq, gk, gv, gwo, gbq, gbk, gbv, gbo
 			qrow := tp.q[i*d+head*dh : i*d+head*dh+dh]
 			dq := dQ[i*d+head*dh : i*d+head*dh+dh]
 			for j := 0; j <= i; j++ {
-				dS := tp.attn[base+j] * (dAttn[base+j] - dot) * scale
+				dist := i - j
+				if dist >= span {
+					panic("relative position")
+				}
+				dScore := tp.attn[base+j] * (dAttn[base+j] - dot)
+				dS := dScore * scale
 				krow := tp.k[j*d+head*dh : j*d+head*dh+dh]
 				axpy(dS, krow, dq)
 				axpy(dS, qrow, dK[j*d+head*dh:j*d+head*dh+dh])
+				grel[head*span+dist] += dScore
 			}
 		}
 	}
